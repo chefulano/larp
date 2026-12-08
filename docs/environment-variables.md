@@ -214,3 +214,8 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
 | `LARP_HEAP_COALESCE` | `0`, `off`, `false`, `no` to disable | `1` (on) | Temporary rollback switch (scheduled for removal after v1.2.x validation): disables small (`<= 4 KiB`) fed-heap write coalescing before upload staging. |
+
+### Allocator (`mimalloc`)
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `MIMALLOC_PURGE_DELAY` | Integer milliseconds (e.g. `10`) | `1000` | Upstream `mimalloc` v3 environment variable (not a `LARP_*` flag). Controls how soon freed pages from `larp`'s Rust global allocator (`apps/larp/src/main.rs`) are scheduled for decommit. |
