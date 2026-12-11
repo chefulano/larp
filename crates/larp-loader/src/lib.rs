@@ -24,6 +24,7 @@
 mod console_insn;
 mod crash;
 mod detour;
+pub mod fwpool_guard;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;

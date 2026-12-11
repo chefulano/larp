@@ -1318,6 +1318,10 @@ pub struct Hooks {
     /// allocator's own lock, and its free-node check made to reject the -1
     /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
+    /// Multi-worker `fwPool` (`0x98f14d0`) archetype phase (`title+0x5247960`):
+    /// detoured under a re-entrant `CRITICAL_SECTION` to eliminate
+    /// `+0x5247a9b` / `+0x5247bf2` vtable UAF, bitset RMW, and SwissTable races.
+    pub fwpool_guard: Option<Function>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -2119,6 +2123,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    fwpool_guard: Some(Function {
+        rva: 0x0524_7960,
+        // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x48
+        entry: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+            0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
+        ],
+        rip_relative: &[],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2200,5 +2213,22 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
+    #[test]
+    fn fwpool_guard_prologue_matches_audited_5247960_and_detour_invariants() {
+        let f = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.fwpool_guard)
+            .expect("1.0.2.1 fwpool_guard entry");
+        assert_eq!(f.rva, 0x0524_7960);
+        assert_eq!(
+            f.entry,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+                0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
+            ]
+        );
+        assert!((5..=19).contains(&f.entry.len()));
+        assert!(f.rip_relative.is_empty());
     }
 }

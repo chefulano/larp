@@ -864,6 +864,55 @@ mod range_allocator_tests {
     }
 }
 
+/// Serializes concurrent worker entries into the title's `fwPool` (`0x98f14d0`)
+/// archetype phase (`title+0x5247960`) under a re-entrant `CRITICAL_SECTION`
+/// to prevent load-time null-vtable crashes (`+0x5247a9b` / `+0x5247bf2`),
+/// non-atomic bitset RMW races, and SwissTable read/zero races.
+///
+/// Active by default on audited retail builds; set `LARP_NO_FWPOOL_GUARD=1`
+/// to disable. Call before the title runs.
+pub fn fwpool_guard(blake3_hex: &str, base: usize) {
+    const WITHOUT: &str = "concurrent fwPool archetype worker race (+0x5247a9b/+0x5247bf2) is not guarded";
+    if !larp_loader::fwpool_guard::enabled() {
+        tracing::info!("hook: fwPool race guard disabled via LARP_NO_FWPOOL_GUARD; {WITHOUT}");
+        return;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fwpool_guard.as_ref()) else {
+        tracing::debug!("hook: none for this build (fwPool guard): {WITHOUT}");
+        return;
+    };
+    // SAFETY: `base` is the mapped title image matching `blake3_hex`; `f.entry`
+    // is the audited 16-byte position-independent prologue at `title+0x5247960`
+    // with 0 RIP-relative operands and 0 internal branch targets; no title thread
+    // runs yet.
+    match unsafe { larp_loader::fwpool_guard::install(base + f.rva, f.entry, f.rip_relative) } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", f.rva),
+            prologue_bytes = f.entry.len(),
+            "hook: fwPool multi-worker race guard placed (re-entrant CRITICAL_SECTION on title+0x5247960)"
+        ),
+        Err(e) => tracing::warn!(
+            "hook: fwPool race guard at title+{:#x} not placed: {e}; {WITHOUT}",
+            f.rva
+        ),
+    }
+}
+
+#[cfg(test)]
+mod fwpool_guard_tests {
+    use super::RETAIL_BUILD;
+
+    #[test]
+    fn retail_table_matches_audited_5247960_prologue() {
+        let f = larp_game::hooks::hooks(RETAIL_BUILD)
+            .and_then(|h| h.fwpool_guard)
+            .expect("the build's fwpool_guard entry");
+        assert_eq!(f.rva, 0x0524_7960);
+        assert_eq!(f.entry, &larp_loader::fwpool_guard::PROLOGUE_5247960);
+        assert!(f.rip_relative.is_empty());
+    }
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
