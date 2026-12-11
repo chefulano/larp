@@ -168,7 +168,7 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
 }
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
     let &(_, _, at) = heaps

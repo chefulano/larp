@@ -2760,6 +2760,77 @@ impl State {
         }
     }
 
+    fn sync_heaps(&mut self, list: &HostList) {
+        if self.host_heaps != self.heaps {
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n = 0usize;
+            for &h in &self.heaps {
+                if h != 0
+                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                {
+                    list.keep(&host_heap.heap);
+                    if n < heaps.len() {
+                        heaps[n] = Some(host_heap.heap.clone());
+                        n += 1;
+                    }
+                }
+            }
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+    }
+
+    /// Stages a matching shader-visible UAV descriptor for
+    /// `ClearUnorderedAccessView*` in the bound view heap (or the heap owning
+    /// `hint_gpu` when none is bound yet) and ensures its heap is bound on
+    /// `list`.
+    pub(crate) fn stage_clear_uav(
+        &mut self,
+        list: &HostList,
+        hint_gpu: u64,
+        host_cpu: D3D12_CPU_DESCRIPTOR_HANDLE,
+        resource: &ID3D12Resource,
+    ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let device = &crate::host::host()?.device;
+        let (heap_key, host_heap) = if self.heaps[0] != 0 {
+            let h = self.heaps[0];
+            self.sync_heaps(list);
+            (h, crate::descriptor::heap(h as This).host()?)
+        } else {
+            let (heap, _) = crate::descriptor::shader_slot(hint_gpu)?;
+            if heap.samplers() {
+                return None;
+            }
+            let h = std::ptr::from_ref(heap) as usize;
+            let host_heap = heap.host()?;
+            list.keep(&host_heap.heap);
+            // SAFETY: an open list and a live shader-visible view heap.
+            unsafe { list.list.SetDescriptorHeaps(&[Some(host_heap.heap.clone())]) };
+            // Mark bound heaps dirty so the next draw/dispatch restores `self.heaps`.
+            self.host_heaps = [usize::MAX; 2];
+            self.host_roots = [0; 2];
+            (h, host_heap)
+        };
+        let index = self.single(heap_key, host_heap)?;
+        let gpu_cpu = host_heap.cpu(index);
+        // SAFETY: `host_cpu` holds a freshly created non-shader-visible UAV and `gpu_cpu`
+        // is a dynamic slot of `host_heap`.
+        unsafe {
+            device.CopyDescriptorsSimple(
+                1,
+                gpu_cpu,
+                host_cpu,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        host_heap.set_shift(index, 0);
+        crate::shows::wrote(gpu_cpu, Some(resource), "as a clear UAV");
+        self.held.push(HeldResource(resource.clone()));
+        Some(host_heap.gpu_handle(index))
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
         // A pipeline set puts its own sample mask back on the four pixels of
@@ -3578,25 +3649,7 @@ impl State {
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
-        if self.host_heaps != self.heaps {
-            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
-            let mut n = 0usize;
-            for &h in &self.heaps {
-                if h != 0
-                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                {
-                    list.keep(&host_heap.heap);
-                    if n < heaps.len() {
-                        heaps[n] = Some(host_heap.heap.clone());
-                        n += 1;
-                    }
-                }
-            }
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
-        }
+        self.sync_heaps(list);
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.

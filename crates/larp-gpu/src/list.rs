@@ -1915,6 +1915,306 @@ extern "system" fn clear_dsv(
     };
 }
 
+/// Opt-in `LARP_CLEAR_UAV=1`: forwards `ClearUnorderedAccessView{Uint,Float}`
+/// (slots 53-54) to host D3D12. Strictly OFF (`0`) by default to avoid extra
+/// descriptor-staging and CPU refresh/snapshot pressure when unneeded.
+fn parse_clear_uav(value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        larp_core::switch::word_in(
+            "LARP_CLEAR_UAV",
+            value,
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        ),
+        Some("1" | "on" | "true" | "yes")
+    )
+}
+
+fn clear_uav_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_clear_uav(std::env::var_os("LARP_CLEAR_UAV").as_deref());
+        if on {
+            tracing::info!("list: ClearUnorderedAccessView enabled (LARP_CLEAR_UAV=1)");
+        }
+        on
+    })
+}
+
+/// A full-resource UAV clear (`rect_count == 0`) overwrites the entire cleared
+/// range, so pre-uploading CPU bytes via `shadow.refresh` is unnecessary.
+#[inline]
+fn uav_clear_needs_refresh(rect_count: u32) -> bool {
+    rect_count > 0
+}
+
+/// `LARP_DISCARD_RESOURCE`: forwards `DiscardResource` (slot 55) on already-made
+/// textures without eagerly allocating unmade host resources. Defaults ON (`1`);
+/// set `=0` for A/B rollback.
+fn parse_discard_resource(value: Option<&std::ffi::OsStr>) -> bool {
+    !matches!(
+        larp_core::switch::word_in(
+            "LARP_DISCARD_RESOURCE",
+            value,
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        ),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn discard_resource_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_discard_resource(std::env::var_os("LARP_DISCARD_RESOURCE").as_deref());
+        if !on {
+            tracing::info!("list: DiscardResource disabled (LARP_DISCARD_RESOURCE=0)");
+        }
+        on
+    })
+}
+
+fn resolve_clear_uav_view(cpu: u64, gpu: u64, resource: This) -> Option<(crate::descriptor::View, This)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    let view = crate::descriptor::view(cpu)
+        .or_else(|| crate::descriptor::view(gpu))
+        .filter(|v| matches!(v, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)))
+        .or_else(|| {
+            if resource.is_null() {
+                return None;
+            }
+            let (copy, twin) = crate::resource::host_side_made(resource)?;
+            // SAFETY: a live resource.
+            let allow_uav = unsafe { copy.texture.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0;
+            (allow_uav || twin.is_some())
+                .then_some(crate::descriptor::View::Unordered(resource as usize, 0, None))
+        })?;
+    let track = if !resource.is_null() {
+        resource
+    } else if let crate::descriptor::View::Unordered(r, ..) = view {
+        r as This
+    } else {
+        resource
+    };
+    Some((view, track))
+}
+
+fn note_uav_clear_use(
+    list: &crate::host::HostList,
+    view: &crate::descriptor::View,
+    track: This,
+    host_res: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    rect_count: u32,
+) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    if !track.is_null() && crate::resource::host_copy_made(track).is_some() {
+        uses(list, track, UNORDERED_ACCESS);
+    } else if let Some((shadow, addr, len)) = crate::descriptor::host::buffer_copy(view) {
+        if uav_clear_needs_refresh(rect_count) {
+            shadow.refresh(list, addr, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
+        }
+        shadow.gpu_writes(list, addr, len);
+    }
+    list.keep(host_res);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clear_uav_with<T>(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [T; 4],
+    count: u32,
+    rects: *const Rect,
+    record_clear: impl FnOnce(
+        &crate::host::HostList,
+        windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
+        windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+        &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        &[T; 4],
+        &[windows::Win32::Foundation::RECT],
+    ),
+) {
+    if !clear_uav_enabled() {
+        return;
+    }
+    // SAFETY: the title passes four scalar clear values (null is tolerated).
+    let Some(values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    if count > 0 && rects.is_null() {
+        return;
+    }
+    let Some(_list) = host_list(this) else {
+        return;
+    };
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let Some((view, track)) = resolve_clear_uav_view(cpu, gpu, resource) else {
+        return;
+    };
+    let host_cpu = host.uav_slot();
+    let Some(host_res) = crate::descriptor::host::make_uav(&view, host_cpu) else {
+        return;
+    };
+    let rects = if count > 0 && !rects.is_null() {
+        // SAFETY: the title passes `count` rectangles, laid out as `RECT`.
+        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    with_state(this, |list, state| {
+        let Some(host_gpu) = state.stage_clear_uav(list, gpu, host_cpu, &host_res) else {
+            return;
+        };
+        note_uav_clear_use(list, &view, track, &host_res, count);
+        record_clear(list, host_gpu, host_cpu, &host_res, values, &rects);
+    });
+}
+
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav uint");
+    clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewUint(host_gpu, host_cpu, host_res, values, rects);
+        }
+    });
+}
+
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [f32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    let _zone = larp_tracy::zone_fine!("list: clear uav float");
+    clear_uav_with(this, gpu, cpu, resource, values, count, rects, |list, host_gpu, host_cpu, host_res, values, rects| {
+        // SAFETY: an open list; matching shader-visible and non-shader-visible UAV handles for `host_res`.
+        unsafe {
+            list.list.ClearUnorderedAccessViewFloat(host_gpu, host_cpu, host_res, values, rects);
+        }
+    });
+}
+
+#[repr(C)]
+struct DiscardRegion {
+    num_rects: u32,
+    rects: *const Rect,
+    first_subresource: u32,
+    num_subresources: u32,
+}
+
+fn clamp_discard_region(
+    r: &DiscardRegion,
+    total: u32,
+) -> Option<(windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION, bool)> {
+    if (r.num_rects > 0) != (!r.rects.is_null()) || r.num_subresources == 0 || r.first_subresource >= total {
+        return None;
+    }
+    let has_rects = r.num_rects > 0;
+    let num_subresources = r.num_subresources.min(total - r.first_subresource);
+    Some((
+        windows::Win32::Graphics::Direct3D12::D3D12_DISCARD_REGION {
+            NumRects: r.num_rects,
+            pRects: r.rects.cast(),
+            FirstSubresource: r.first_subresource,
+            NumSubresources: num_subresources,
+        },
+        has_rects,
+    ))
+}
+
+fn discard_subresource_ranges(first: u32, count: u32, total: u32) -> Vec<[u32; 6]> {
+    if first == 0 && count >= total {
+        vec![[u32::MAX, 0, 0, 0, 0, 0]]
+    } else {
+        (first..first + count).map(|s| [s, 0, 0, 0, 0, 0]).collect()
+    }
+}
+
+extern "system" fn discard_resource(
+    this: This,
+    resource: This,
+    region: *const DiscardRegion,
+) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DISCARD_REGION, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+    let _zone = larp_tracy::zone_fine!("list: discard resource");
+    if !discard_resource_enabled() {
+        return;
+    }
+    // Unmade textures are already undefined -> no-op without eager VRAM/twin allocation.
+    let (Some(list), Some(copy)) = (
+        host_list(this),
+        (!resource.is_null()).then(|| crate::resource::host_copy_made(resource)).flatten(),
+    ) else {
+        return;
+    };
+    if copy.rest().is_some() {
+        return;
+    }
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    let allow = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
+        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
+        | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+    if d.Flags.0 & allow == 0 {
+        return;
+    }
+    let mips = u32::from(d.MipLevels).max(1);
+    let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        u32::from(d.DepthOrArraySize).max(1)
+    };
+    let total = mips.saturating_mul(slices);
+    let mut clamped: Option<D3D12_DISCARD_REGION> = None;
+    let mut has_rects = false;
+    if !region.is_null() {
+        // SAFETY: the title passes a `DiscardRegion`.
+        let Some((c, rects)) = clamp_discard_region(unsafe { &*region }, total) else {
+            return;
+        };
+        clamped = Some(c);
+        has_rects = rects;
+    }
+    let Some(layout) = list.layout_now(&copy) else {
+        return;
+    };
+    if matches!(
+        layout,
+        crate::barriers::LAYOUT_RENDER_TARGET
+            | crate::barriers::LAYOUT_UNORDERED_ACCESS
+            | crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE
+    ) {
+        list.keep(&copy.texture);
+        // SAFETY: an open list, a live discardable texture in a writable layout, and validated region.
+        unsafe { list.list.DiscardResource(&copy.texture, clamped.as_ref().map(std::ptr::from_ref)) };
+    } else if layout != crate::barriers::LAYOUT_UNDEFINED && !has_rects {
+        let subs = match clamped {
+            Some(r) => discard_subresource_ranges(r.FirstSubresource, r.NumSubresources, total),
+            None => vec![[u32::MAX, 0, 0, 0, 0, 0]],
+        };
+        list.keep(&copy.texture);
+        crate::barriers::discard_textures(list, &copy.texture, &subs, layout);
+    }
+}
+
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
@@ -2895,7 +3195,7 @@ extern "system" fn insert_timing_marker(_this: This, opcode: u8) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 55] = [
+const METHODS: [(usize, *const ()); 58] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2936,6 +3236,9 @@ const METHODS: [(usize, *const ()); 55] = [
     (50, state::targets as *const ()),            // 0x190
     (51, clear_dsv as *const ()),                 // 0x198
     (52, clear_rtv as *const ()),                 // 0x1a0
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
+    (55, discard_resource as *const ()),          // 0x1b8
     (56, set_marker as *const ()),                // 0x1c0 PIX SetMarker
     (57, begin_event as *const ()),               // 0x1c8 PIX BeginEvent
     (58, end_event as *const ()),                 // 0x1d0 PIX EndEvent
@@ -3443,5 +3746,87 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod discard_and_uav_tests {
+    use super::*;
+
+    #[test]
+    fn clamp_discard_region_validates_rects_and_subresources() {
+        let r = Rect { left: 0, top: 0, right: 4, bottom: 4 };
+        let empty = DiscardRegion { num_rects: 1, rects: std::ptr::null(), first_subresource: 0, num_subresources: 1 };
+        assert!(clamp_discard_region(&empty, 4).is_none());
+
+        let dangling = DiscardRegion { num_rects: 0, rects: &r, first_subresource: 0, num_subresources: 1 };
+        assert!(clamp_discard_region(&dangling, 4).is_none());
+
+        let oob = DiscardRegion { num_rects: 0, rects: std::ptr::null(), first_subresource: 4, num_subresources: 1 };
+        assert!(clamp_discard_region(&oob, 4).is_none());
+
+        let zero_subs = DiscardRegion { num_rects: 0, rects: std::ptr::null(), first_subresource: 0, num_subresources: 0 };
+        assert!(clamp_discard_region(&zero_subs, 4).is_none());
+
+        let valid = DiscardRegion { num_rects: 1, rects: &r, first_subresource: 2, num_subresources: 10 };
+        let (clamped, has_rects) = clamp_discard_region(&valid, 4).unwrap();
+        assert!(has_rects);
+        assert_eq!(clamped.FirstSubresource, 2);
+        assert_eq!(clamped.NumSubresources, 2);
+        assert_eq!(discard_subresource_ranges(0, 4, 4), vec![[u32::MAX, 0, 0, 0, 0, 0]]);
+        assert_eq!(discard_subresource_ranges(1, 2, 4), vec![[1, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0]]);
+    }
+
+    #[test]
+    fn list_vtable_maps_clear_uav_and_discard_below_newer_shift() {
+        assert_eq!(newer_slot(53), 53);
+        assert_eq!(newer_slot(54), 54);
+        assert_eq!(newer_slot(55), 55);
+        assert_eq!(newer_slot(59), 61);
+        assert_eq!(LIST_FUNCTIONS.0[53], clear_uav_uint as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[54], clear_uav_float as *const ());
+        assert_eq!(LIST_FUNCTIONS.0[55], discard_resource as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[53], clear_uav_uint as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[54], clear_uav_float as *const ());
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[55], discard_resource as *const ());
+    }
+
+    #[test]
+    fn discard_resource_defaults_on_and_rolls_back_on_zero() {
+        use std::ffi::OsStr;
+        assert!(parse_discard_resource(None));
+        for on in ["", " ", "1", "on", "ON", "true", "yes", " 1 ", "bogus"] {
+            assert!(
+                parse_discard_resource(Some(OsStr::new(on))),
+                "{on:?} must leave DiscardResource enabled"
+            );
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(
+                !parse_discard_resource(Some(OsStr::new(off))),
+                "{off:?} must disable DiscardResource"
+            );
+        }
+    }
+
+    #[test]
+    fn clear_uav_defaults_off_and_skips_refresh_on_full_clear() {
+        use std::ffi::OsStr;
+        assert!(!parse_clear_uav(None));
+        for off in ["", " ", "0", "off", "OFF", "false", "no", " 0 ", "bogus"] {
+            assert!(
+                !parse_clear_uav(Some(OsStr::new(off))),
+                "{off:?} must keep ClearUAV disabled"
+            );
+        }
+        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(
+                parse_clear_uav(Some(OsStr::new(on))),
+                "{on:?} must enable ClearUAV"
+            );
+        }
+        assert!(!uav_clear_needs_refresh(0));
+        assert!(uav_clear_needs_refresh(1));
+        assert!(uav_clear_needs_refresh(4));
     }
 }

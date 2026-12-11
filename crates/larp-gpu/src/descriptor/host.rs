@@ -3213,6 +3213,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    track_shows: bool,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
     let Some(shadow) = (if copy_memo() {
@@ -3320,7 +3321,9 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
-    crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+    if track_shows {
+        crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         true,
@@ -3611,6 +3614,29 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with(view, at, true)
+}
+
+/// Builds a non-shader-visible unordered access view at `cpu_at` for
+/// `ClearUnorderedAccessView*` without registering `cpu_at` in `crate::shows`
+/// or eagerly allocating an unmade host texture, returning the resolved host
+/// resource when `view` is a valid UAV.
+pub(crate) fn make_uav(view: &View, cpu_at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
+    if !matches!(view, View::Unordered(..) | View::Placed(true, ..)) || crate::texevents::takes(view) {
+        return None;
+    }
+    if let View::Unordered(r, ..) = view {
+        let resource = *r as crate::object::This;
+        if crate::resource::buffer_bytes(resource).is_none()
+            && crate::resource::host_copy_made(resource).is_none()
+        {
+            return None;
+        }
+    }
+    make_with(view, cpu_at, false).and_then(|(kept, _)| kept)
+}
+
+fn make_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, track_shows: bool) -> Option<(Kept, u32)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3693,7 +3719,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, track_shows)
                     }
                     _ => None,
                 };
@@ -3746,7 +3772,9 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     at,
                 )
             };
-            crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+            if track_shows {
+                crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
+            }
             Some((Some(texture.clone()), 0))
         }
         View::Sampler(words) => {
@@ -3771,7 +3799,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 return make_event(view, at).map(|(kept, _)| (kept, 0));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at);
+                let made = make_with(&view, at, track_shows);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -3801,7 +3829,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                buffer_uav(address, len, uav_desc(words), at, track_shows)
             } else {
                 buffer_srv(address, len, srv_desc(words), at)
             }
