@@ -4206,7 +4206,9 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
-/// finished.
+/// finished. Callers that split readbacks from non-readbacks must drain once
+/// and partition the returned `Vec` so `staging.taken` is called exactly once
+/// per item.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     OWNED_WAITING.store(false, Ordering::Release);

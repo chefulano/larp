@@ -8413,10 +8413,124 @@ impl Host {
     /// behind every compute flight the card may still run: the layer copies
     /// it back behind its writers, and no rule of the title's read so far
     /// orders a CPU write into it against that.
+    /// Dispatches a drained batch of `pieces`, non-readback `owned_sends`
+    /// (`up`), and `heapfeed` copies onto `copy_queue` via `copy_send_refs`,
+    /// gating `sparse::send` + `copies_behind_tiles` strictly on
+    /// `!pieces.is_empty()` and retiring uploads/shadows in one
+    /// `retire_release` call. Returns `true` when any copy work was submitted.
+    fn send_copy_queue_batch(
+        &self,
+        number: u64,
+        pieces: Vec<CopyUp>,
+        up: Vec<crate::shadow::OwnedSend>,
+        heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    ) -> bool {
+        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
+        if total == 0 {
+            return false;
+        }
+        if !pieces.is_empty() {
+            crate::sparse::send(self);
+            self.copies_behind_tiles();
+        }
+        let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+        for c in &pieces {
+            copies.push(CopyRef {
+                class: c.class,
+                to: &c.to,
+                from: &c.from,
+                offset: c.offset,
+                at: c.at,
+                len: c.len,
+            });
+        }
+        for send in &up {
+            copies.push(CopyRef {
+                class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                to: &send.copy.buffer,
+                from: &send.upload,
+                offset: send.offset,
+                at: 0,
+                len: send.len,
+            });
+        }
+        if let Some((ref queued, ref buffer)) = heap {
+            for q in queued {
+                copies.push(CopyRef {
+                    class: CopyClass::Heap,
+                    to: buffer,
+                    from: &q.buffer,
+                    offset: q.offset,
+                    at: q.at,
+                    len: q.len,
+                });
+            }
+        }
+        self.copy_send_refs(number, &copies);
+        drop(copies);
+        if !pieces.is_empty() {
+            crate::pieces::sent(&pieces);
+        }
+        let mut retired_bytes: usize = pieces
+            .iter()
+            .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
+            Vec::with_capacity(up.len());
+        for send in up {
+            if send.own_buffer() {
+                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_up.push(send.upload);
+            }
+            retired_shadows.push(send.copy);
+        }
+        if let Some((queued, _buffer)) = heap {
+            for q in queued {
+                if q.arena.is_none() {
+                    retired_bytes = retired_bytes.saturating_add(q.len as usize);
+                    retired_up.push(q.buffer);
+                }
+            }
+        }
+        if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
+            retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
+        }
+        true
+    }
+
+    /// Phase 1 early `copy_queue` DMA kick at the top of `Host::submit` (right
+    /// after `object_send`, before `AskOnce` / `run_deferred` / `take_snapshots`
+    /// / `texture_send`). Drains already-queued `pieces`, `heapfeed`, and
+    /// `owned_sends(number)` once (so `staging.taken` runs exactly once per
+    /// item), submits all non-readback uploads onto `copy_queue` +
+    /// `signal_copies()`, and returns `phase1_readbacks` in strict FIFO order
+    /// for Phase 2 on `GRAPHICS`.
+    fn early_copy_kick(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+        let _zone = larp_tracy::zone!("early_copy_kick");
+        let pieces = crate::pieces::take();
+        let owned_all = if crate::shadow::owned_sends_waiting() {
+            crate::shadow::owned_sends(number)
+        } else {
+            Vec::new()
+        };
+        let (phase1_readbacks, up) =
+            partition_owned_fifo(owned_all, |send| send.copy.readback().is_some());
+        let heap = if crate::heapfeed::queued() {
+            crate::heapfeed::take_for_send(number)
+        } else {
+            None
+        };
+        if self.send_copy_queue_batch(number, pieces, up, heap) {
+            self.signal_copies();
+        }
+        phase1_readbacks
+    }
+
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    /// `copy_send_refs` submission with zero per-copy COM clones and batched
+    /// retirement, then submits merged FIFO readbacks on `GRAPHICS`.
+    fn small_and_heap_send(&self, number: u64, phase1_readbacks: Vec<crate::shadow::OwnedSend>) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -8424,83 +8538,15 @@ impl Host {
         } else {
             Vec::new()
         };
-        let (owned, up): (Vec<_>, Vec<_>) = owned_all
-            .into_iter()
-            .partition(|send| send.copy.readback().is_some());
+        let (phase2_readbacks, up) =
+            partition_owned_fifo(owned_all, |send| send.copy.readback().is_some());
+        let owned = merge_fifo_readbacks(phase1_readbacks, phase2_readbacks);
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
-        let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
-        if total > 0 {
-            if !pieces.is_empty() {
-                crate::sparse::send(self);
-                self.copies_behind_tiles();
-            }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
-                }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
-            if !pieces.is_empty() {
-                crate::pieces::sent(&pieces);
-            }
-            let mut retired_bytes: usize = pieces
-                .iter()
-                .fold(0usize, |acc, c| acc.saturating_add(c.len as usize));
-            let mut retired_up: Vec<ID3D12Resource> = Vec::new();
-            let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> =
-                Vec::with_capacity(up.len());
-            for send in up {
-                if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                    retired_up.push(send.upload);
-                }
-                retired_shadows.push(send.copy);
-            }
-            if let Some((queued, _buffer)) = heap {
-                for q in queued {
-                    if q.arena.is_none() {
-                        retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
-                    }
-                }
-            }
-            if !pieces.is_empty() || !retired_up.is_empty() || !retired_shadows.is_empty() {
-                retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
-            }
-        }
+        self.send_copy_queue_batch(number, pieces, up, heap);
         if owned.is_empty() {
             return;
         }
@@ -8553,13 +8599,15 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    fn small_send(&self, number: u64) {
+    fn small_send(&self, number: u64, phase1_readbacks: Vec<crate::shadow::OwnedSend>) {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-        if owned.is_empty() {
+        if owned.is_empty() && phase1_readbacks.is_empty() {
             return;
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let (phase2_readbacks, up) =
+            partition_owned_fifo(owned, |send| send.copy.readback().is_some());
+        let owned = merge_fifo_readbacks(phase1_readbacks, phase2_readbacks);
         if !up.is_empty() {
             let copies: Vec<CopyUp> = up
                 .iter()
@@ -11329,6 +11377,16 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
+        // Phase 1 early `copy_queue` DMA kick (`LARP_EARLY_COPY_KICK=1`):
+        // submit already-queued pieces/heapfeed/non-readback owned_sends so
+        // copy-queue DMA overlaps CPU submission prep (`AskOnce`,
+        // `run_deferred`, `take_snapshots`, `texture_send`), while carrying
+        // Phase 1 readbacks in strict FIFO order to Phase 2.
+        let phase1_readbacks = if early_copy_kick_enabled() {
+            self.early_copy_kick(this_submission)
+        } else {
+            Vec::new()
+        };
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -11596,10 +11654,10 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+            self.small_and_heap_send(this_submission, phase1_readbacks);
         } else {
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
+            if !phase1_readbacks.is_empty() || crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission, phase1_readbacks);
             }
             // The fed heap's copies (`crate::heapfeed`), whichever threads
             // queued them: to the copy queue, and this submission's lists behind
@@ -20646,5 +20704,103 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+/// Parses `LARP_EARLY_COPY_KICK`: default ON (`true`), off on
+/// `0`/`off`/`false`/`no`.
+fn parse_early_copy_kick(value: Option<&std::ffi::OsStr>) -> bool {
+    !matches!(
+        larp_core::switch::word_in(
+            "LARP_EARLY_COPY_KICK",
+            value,
+            &["0", "off", "false", "no", "1", "on", "true", "yes"],
+        ),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether `Host::submit` runs a Phase 1 early `copy_queue` DMA kick right
+/// after `object_send` (before `AskOnce` / `run_deferred` / `take_snapshots` /
+/// `texture_send`) so copy-queue uploads overlap CPU submission prep
+/// (`LARP_EARLY_COPY_KICK`, default ON; set `=0` for A/B rollback).
+fn early_copy_kick_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_early_copy_kick(std::env::var_os("LARP_EARLY_COPY_KICK").as_deref());
+        if !on {
+            tracing::info!("submit: early copy_queue kick disabled (LARP_EARLY_COPY_KICK=0)");
+        }
+        on
+    })
+}
+
+/// Partitions drained `owned_sends` into `(readbacks, non_readbacks)` while
+/// preserving strict FIFO order of both partitions (draining `owned_sends`
+/// once guarantees `staging.taken` is called exactly once per item).
+fn partition_owned_fifo<T>(items: Vec<T>, mut is_readback: impl FnMut(&T) -> bool) -> (Vec<T>, Vec<T>) {
+    let mut readbacks = Vec::new();
+    let mut non_readbacks = Vec::with_capacity(items.len());
+    for item in items {
+        if is_readback(&item) {
+            readbacks.push(item);
+        } else {
+            non_readbacks.push(item);
+        }
+    }
+    (readbacks, non_readbacks)
+}
+
+/// Prepends Phase 1 readback sends ahead of Phase 2 readback sends in strict
+/// FIFO order.
+fn merge_fifo_readbacks<T>(mut phase1: Vec<T>, phase2: Vec<T>) -> Vec<T> {
+    if phase1.is_empty() {
+        return phase2;
+    }
+    phase1.extend(phase2);
+    phase1
+}
+
+#[cfg(test)]
+mod early_copy_kick_tests {
+    use super::{merge_fifo_readbacks, parse_early_copy_kick, partition_owned_fifo};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn early_copy_kick_toggle_defaults_on_and_rolls_back() {
+        assert!(parse_early_copy_kick(None));
+        for on in ["", " ", "1", "on", "ON", "true", "yes", " 1 ", "bogus"] {
+            assert!(
+                parse_early_copy_kick(Some(OsStr::new(on))),
+                "{on:?} must keep early copy kick enabled"
+            );
+        }
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(
+                !parse_early_copy_kick(Some(OsStr::new(off))),
+                "{off:?} must disable early copy kick"
+            );
+        }
+    }
+
+    #[test]
+    fn early_copy_kick_fifo_partition_and_merge_preserves_order_and_singleness() {
+        // Phase 1 single drain partitioned into (readbacks, non-readbacks).
+        let p1_drained = vec![(1, true), (2, false), (3, true), (4, false)];
+        let (p1_rb, p1_up) = partition_owned_fifo(p1_drained, |x| x.1);
+        assert_eq!(p1_up, vec![(2, false), (4, false)]);
+        assert_eq!(p1_rb, vec![(1, true), (3, true)]);
+
+        // Phase 2 late-arriving drain partitioned and merged behind Phase 1 readbacks.
+        let p2_drained = vec![(5, false), (6, true), (7, false), (8, true)];
+        let (p2_rb, p2_up) = partition_owned_fifo(p2_drained, |x| x.1);
+        assert_eq!(p2_up, vec![(5, false), (7, false)]);
+        let merged_rb = merge_fifo_readbacks(p1_rb, p2_rb);
+        assert_eq!(merged_rb, vec![(1, true), (3, true), (6, true), (8, true)]);
+        assert_eq!(p1_up.len() + p2_up.len() + merged_rb.len(), 8);
+
+        // Empty Phase 1 or Phase 2 passes through unchanged.
+        assert_eq!(merge_fifo_readbacks(Vec::new(), vec![10, 11]), vec![10, 11]);
+        assert_eq!(merge_fifo_readbacks(vec![10, 11], Vec::new()), vec![10, 11]);
     }
 }
