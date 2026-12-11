@@ -787,8 +787,7 @@ impl HostPipeline {
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
                             RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                            Flags: tabled_descriptor_range_flags(uav),
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
                         let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
@@ -1788,5 +1787,34 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[test]
+    fn tabled_srv_uses_data_static_while_set_at_execute() {
+        assert_eq!(
+            tabled_descriptor_range_flags(false),
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
+        assert_eq!(
+            tabled_descriptor_range_flags(true),
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+        );
+    }
+}
+
+/// Descriptor-range flags for single-entry tabled root descriptors in the
+/// translated root signature: UAVs remain `DATA_VOLATILE`, while the read-only
+/// `t252` (`SLOT_TABLES`) SRV uses `DATA_STATIC_WHILE_SET_AT_EXECUTE` because
+/// its per-list scratch chunks are written before draw/dispatch and never
+/// aliased by UAV writes.
+fn tabled_descriptor_range_flags(uav: bool) -> D3D12_DESCRIPTOR_RANGE_FLAGS {
+    if uav {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+    } else {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
     }
 }
