@@ -181,7 +181,7 @@ extern "system" fn space_info(_: This, out: *mut SpaceInfo) -> HRESULT {
 /// Tells our prompts apart from other calls on the same block.
 static PROMPT: u8 = 0;
 
-/// There is nobody to ask: granted when the quota has room, else declined.
+/// Without a user to free space, only bytes writable now can be granted.
 extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock) -> HRESULT {
     xasync::finished(block, (&raw const PROMPT).cast(), answer(bytes, space()))
 }
@@ -189,7 +189,7 @@ extern "system" fn prompt_for_space(_: This, bytes: u64, block: *mut AsyncBlock)
 /// A usage that could not be read fails the prompt rather than granting it.
 fn answer(bytes: u64, space: Result<SpaceInfo, HRESULT>) -> HRESULT {
     match space {
-        Ok(info) if bytes <= info.total_free => S_OK,
+        Ok(info) if bytes <= info.available_free => S_OK,
         Ok(_) => E_ABORT,
         Err(hr) => hr,
     }
@@ -219,6 +219,18 @@ mod tests {
     fn failed_disk_space_query_is_not_reported_as_unlimited() {
         assert_eq!(disk_free_result(0, u64::MAX), None);
         assert_eq!(disk_free_result(1, 4096), Some(4096));
+    }
+
+    #[test]
+    fn a_space_prompt_requires_writable_bytes_even_when_quota_remains() {
+        let info = SpaceInfo { available_free: 10, total_free: 100, used: 20, total: 120 };
+        assert_eq!(answer(10, Ok(info)), S_OK);
+        assert_eq!(answer(11, Ok(info)), E_ABORT);
+        assert_eq!(answer(100, Ok(info)), E_ABORT);
+
+        let full = SpaceInfo { available_free: 0, ..info };
+        assert_eq!(answer(0, Ok(full)), S_OK);
+        assert_eq!(answer(1, Ok(full)), E_ABORT);
     }
 
     fn scratch(name: &str) -> PathBuf {

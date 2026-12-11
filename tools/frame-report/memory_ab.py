@@ -66,8 +66,18 @@ def load_samples(path: Path) -> list[dict]:
     """Load a memory CSV, preserving missing optional counters as unknown."""
     with path.open(newline="", encoding="utf-8-sig") as source:
         reader = csv.DictReader(source)
-        columns = set(reader.fieldnames or ())
-        missing = {"utc", *REQUIRED} - columns
+        fieldnames = reader.fieldnames or ()
+        seen = set()
+        duplicates = set()
+        for name in fieldnames:
+            if name in seen:
+                duplicates.add(name)
+            seen.add(name)
+        if duplicates:
+            names = ", ".join(repr(name) for name in sorted(duplicates))
+            raise ValueError(f"{path}: duplicate CSV columns: {names}")
+
+        missing = {"utc", *REQUIRED} - seen
         if missing:
             raise ValueError(f"{path}: missing required columns: {', '.join(sorted(missing))}")
 

@@ -115,6 +115,34 @@ class MemoryABTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing required columns"):
             memory_ab.load_samples(path)
 
+    def test_rejects_duplicate_headers_before_dict_reader_overwrites_values(self):
+        cases = (
+            (
+                "duplicate-required-header.csv",
+                ("utc", "private_commit_mb", "private_commit_mb", "working_set_mb",
+                 "available_physical_mb", "commit_headroom_mb"),
+                ("2026-01-01T00:00:00Z", "200", "20", "1", "1", "1"),
+                "private_commit_mb",
+            ),
+            (
+                "duplicate-optional-header.csv",
+                ("utc", *memory_ab.REQUIRED, "host_copies_mb", "host_copies_mb"),
+                ("2026-01-01T00:00:00Z", "1", "1", "1", "1", "200", "20"),
+                "host_copies_mb",
+            ),
+        )
+        for filename, headers, values, duplicate in cases:
+            with self.subTest(header=duplicate):
+                path = self.root / filename
+                with path.open("w", newline="", encoding="utf-8") as destination:
+                    writer = csv.writer(destination)
+                    writer.writerow(headers)
+                    writer.writerow(values)
+                with self.assertRaisesRegex(
+                    ValueError, f"duplicate CSV columns.*{duplicate}"
+                ):
+                    memory_ab.load_samples(path)
+
     def test_rejects_extra_csv_columns_and_non_finite_values(self):
         extra = self.root / "extra.csv"
         extra.write_text(
