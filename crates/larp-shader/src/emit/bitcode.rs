@@ -623,9 +623,10 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && self.int_value(args[0]) == Some(52)
                 {
-                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    // Ubfe (52): unsigned bitfield extract of `width` bits
+                    // (Ibfe = 51 is signed and sign-extends negative values).
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
