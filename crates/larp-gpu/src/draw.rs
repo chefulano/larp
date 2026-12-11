@@ -373,6 +373,12 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    /// True if any bound RTV has UI dimensions (`3840x2160`, or `1920x1080` while downscaling).
+    target_is_ui: bool,
+    /// True if any bound RTV has `sample_count > 1` (MSAA VRS exclusion).
+    target_msaa: bool,
+    /// Per-list host-emitted Tier-1 VRS state (reset on command-list reset/cut).
+    vrs: crate::vrs::VrsTracker,
     depth: usize,
     /// The bound targets as one number, for the zones of the card's time
     /// (`crate::cardzones::mark`): another set, another zone.
@@ -2586,6 +2592,9 @@ impl State {
             vertex,
             index,
             targets,
+            target_is_ui,
+            target_msaa,
+            vrs,
             depth,
             targets_key,
             depth_state,
@@ -2647,6 +2656,9 @@ impl State {
         *vertex = [VertexView::default(); 32];
         *index = IndexView::default();
         targets.reuse();
+        *target_is_ui = false;
+        *target_msaa = false;
+        vrs.reset();
         *depth = 0;
         *targets_key = 0;
         *depth_state = 0;
@@ -3006,6 +3018,8 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        self.target_is_ui = false;
+        self.target_msaa = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
@@ -3025,6 +3039,14 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            if let Some((w, h, samples)) = crate::resource::target_info(record.resource) {
+                if crate::vrs::is_ui_target_size(w, h, crate::dlss::downscaling()) {
+                    self.target_is_ui = true;
+                }
+                if samples > 1 {
+                    self.target_msaa = true;
+                }
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
@@ -3179,6 +3201,9 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
+        if crate::vrs::policy() != crate::vrs::VrsPolicy::Off {
+            crate::vrs::emit(&list.list7, crate::vrs::DEFAULT_SHADING_RATE);
+        }
         self.set_again(list);
     }
 
@@ -3186,6 +3211,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.vrs.on_host_list_cut();
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
@@ -3213,6 +3239,30 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+    }
+
+    fn apply_shading_rate(&mut self, list: &HostList, p: &HostPipeline) {
+        let policy = crate::vrs::policy();
+        if policy == crate::vrs::VrsPolicy::Off {
+            return;
+        }
+        let partial_quad =
+            self.quad_mask.is_some() && !matches!(self.quad_class(p), Quad::Whole);
+        let draw_unsafe = (p.vrs_pso_unsafe && !p.vrs_deferred)
+            || partial_quad
+            || self.target_is_ui
+            || self.target_msaa
+            || self.targets.is_empty();
+        if let Some(rate) = self.vrs.resolve_for_draw(
+            policy,
+            draw_unsafe,
+            self.target_is_ui,
+            p.vrs_opaque,
+            p.vrs_deferred,
+            p.vrs_zprepass_opaque,
+        ) {
+            crate::vrs::emit(&list.list7, rate);
         }
     }
 
@@ -3394,6 +3444,7 @@ impl State {
             return false;
         }
         self.targets_used(list);
+        self.apply_shading_rate(list, p);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -8939,5 +8990,17 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+
+    #[test]
+    fn state_clear_resets_vrs_tracking() {
+        let mut s = super::State::default();
+        s.vrs.emitted_shading_rate = crate::vrs::COARSE_1X2_SHADING_RATE;
+        s.target_is_ui = true;
+        s.target_msaa = true;
+        s.clear();
+        assert_eq!(s.vrs.emitted_shading_rate, crate::vrs::DEFAULT_SHADING_RATE);
+        assert!(!s.target_is_ui);
+        assert!(!s.target_msaa);
     }
 }

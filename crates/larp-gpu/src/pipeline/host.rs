@@ -171,6 +171,16 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether this pipeline draws a screen-space pass (no vertex inputs, no depth or stencil,
+    /// triangles into at least one color target): full-screen post-FX, deferred lighting, UI.
+    pub(crate) fn screen_pass(&self) -> bool {
+        self.inputs.is_empty()
+            && (self.depth_format == DXGI_FORMAT_UNKNOWN
+                || (!self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool()))
+            && self.targets.NumRenderTargets > 0
+            && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///
@@ -585,6 +595,18 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// Mandatory `1x1 + [PASSTHROUGH, PASSTHROUGH]` VRS PSO-level blacklist.
+    pub(crate) vrs_pso_unsafe: bool,
+    /// Eligible opaque draw (`!any_blend && DepthWrite && !screen_pass()`).
+    pub(crate) vrs_opaque: bool,
+    /// Whitelisted 5 deferred-lighting pixel shaders (`n == 2`, non-integer `RTFormats[0]`,
+    /// `!ps_unsafe`, `!quad_or_mask`, `samples.Count == 1`), bypassing only `screen_pass()`
+    /// and `RTFormats[1]` integer (`R32_UINT` packed HDR diffuse radiance).
+    pub(crate) vrs_deferred: bool,
+    /// Eligible Z-prepass opaque draw (`!any_blend && depth_enable && !depth_write &&
+    /// DepthFunc != ALWAYS && !screen_pass() && !has_integer_rtv && !ps_unsafe &&
+    /// !quad_or_mask && samples.Count == 1`).
+    pub(crate) vrs_zprepass_opaque: bool,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -639,7 +661,93 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+/// Five audited full-screen deferred-lighting pixel shaders whose `SV_Target1`
+/// is packed 10-10-10 float HDR diffuse radiance (`R32_UINT`, not object ID or
+/// stencil) and whose wave-wide light union stays conservative across `1x2`
+/// coarse fragments.
+pub(crate) const VRS_DEFERRED_LIGHTING_PS: [&str; 5] = [
+    "e5a6ec7657990b89",
+    "48e74d16cbfa45e3",
+    "1cd9bc634417a981",
+    "01999631eaafe981",
+    "a944b2f732760372",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VrsPsoFlags {
+    pub(crate) pso_unsafe: bool,
+    pub(crate) opaque: bool,
+    pub(crate) deferred: bool,
+    pub(crate) zprepass_opaque: bool,
+}
+
+fn is_whitelisted_deferred_ps(hash: &str) -> bool {
+    VRS_DEFERRED_LIGHTING_PS
+        .iter()
+        .any(|&h| hash.eq_ignore_ascii_case(h))
+}
+
+pub(crate) fn vrs_flags_from_ps(
+    g: &GraphicsState,
+    ps_hash: Option<&str>,
+    ps_unsafe: bool,
+    quad_or_mask: bool,
+) -> VrsPsoFlags {
+    let n = g.targets.NumRenderTargets.min(8) as usize;
+    let has_integer_rtv = (0..n).any(|i| integer_format(g.targets.RTFormats[i]));
+    let deferred = ps_hash.is_some_and(is_whitelisted_deferred_ps)
+        && n == 2
+        && !integer_format(g.targets.RTFormats[0])
+        && !ps_unsafe
+        && !quad_or_mask
+        && g.samples.Count == 1;
+    let pso_unsafe = quad_or_mask
+        || n == 0
+        || g.screen_pass()
+        || has_integer_rtv
+        || g.samples.Count > 1
+        || ps_unsafe;
+    if pso_unsafe {
+        return VrsPsoFlags {
+            pso_unsafe: true,
+            opaque: false,
+            deferred,
+            zprepass_opaque: false,
+        };
+    }
+    let depth_enable = g.depth.DepthEnable.as_bool();
+    let depth_write = depth_enable && g.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+    let blend0 = g.blend.RenderTarget[0].BlendEnable.as_bool();
+    let any_blend = if g.blend.IndependentBlendEnable.as_bool() {
+        (0..n).any(|i| g.blend.RenderTarget[i].BlendEnable.as_bool())
+    } else {
+        blend0
+    };
+    let opaque = !any_blend && depth_write;
+    let zprepass_opaque = !any_blend
+        && depth_enable
+        && !depth_write
+        && g.depth.DepthFunc != D3D12_COMPARISON_FUNC_ALWAYS
+        && g.samples.Count == 1;
+    VrsPsoFlags {
+        pso_unsafe: false,
+        opaque,
+        deferred,
+        zprepass_opaque,
+    }
+}
+
 impl HostPipeline {
+    fn vrs_flags(g: &GraphicsState, bound: &[Stage], quad_or_mask: bool) -> VrsPsoFlags {
+        let ps = bound.iter().find(|s| s.shader.stage == "pixel");
+        let ps_hash = ps.map(|s| s.shader.hash.as_str());
+        let ps_unsafe = ps.map_or(true, |s| {
+            let t = s.translated();
+            t.ps_vrs_unsafe || t.stores || t.stores_images
+        });
+        vrs_flags_from_ps(g, ps_hash, ps_unsafe, quad_or_mask)
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
@@ -914,6 +1022,10 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                vrs_pso_unsafe: true,
+                vrs_opaque: false,
+                vrs_deferred: false,
+                vrs_zprepass_opaque: false,
             });
         }
         let Some(g) = g else {
@@ -956,6 +1068,7 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let vrs = Self::vrs_flags(g, &bound, quad || quad_stage.is_some());
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -971,6 +1084,10 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                vrs_pso_unsafe: vrs.pso_unsafe,
+                vrs_opaque: vrs.opaque,
+                vrs_deferred: vrs.deferred,
+                vrs_zprepass_opaque: vrs.zprepass_opaque,
             });
         }
 
@@ -1083,6 +1200,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let vrs = Self::vrs_flags(g, &bound, quad || quad_stage.is_some());
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1097,6 +1215,10 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            vrs_pso_unsafe: vrs.pso_unsafe,
+            vrs_opaque: vrs.opaque,
+            vrs_deferred: vrs.deferred,
+            vrs_zprepass_opaque: vrs.zprepass_opaque,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

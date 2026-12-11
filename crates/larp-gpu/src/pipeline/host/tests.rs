@@ -366,3 +366,131 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     assert!(res.is_ok(), "root signature serialization failed: {res:?}");
     assert!(blob.is_some());
 }
+
+#[test]
+fn vrs_deferred_lighting_whitelist_enforces_exact_hash_and_rt_invariants() {
+    use super::{VRS_DEFERRED_LIGHTING_PS, vrs_flags_from_ps};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let make_deflit = || {
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.depth.DepthEnable = false.into();
+        g.depth.StencilEnable = false.into();
+        g.depth_format = DXGI_FORMAT_UNKNOWN;
+        g.targets.NumRenderTargets = 2;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        g.targets.RTFormats[1] = DXGI_FORMAT_R32_UINT;
+        g.samples.Count = 1;
+        assert!(g.screen_pass(), "DefLit draws are screen passes");
+        g
+    };
+
+    let base = make_deflit();
+    for hash in VRS_DEFERRED_LIGHTING_PS {
+        let f = vrs_flags_from_ps(&base, Some(hash), false, false);
+        assert!(f.deferred, "audited DefLit PS {hash} must set vrs_deferred");
+        assert!(f.pso_unsafe, "pso_unsafe remains true for screen_pass + uint RT1");
+        assert!(!f.opaque);
+        assert!(!f.zprepass_opaque);
+    }
+
+    // Unlisted or missing PS hash fails.
+    assert!(!vrs_flags_from_ps(&base, Some("6318f66900000000"), false, false).deferred);
+    assert!(!vrs_flags_from_ps(&base, None, false, false).deferred);
+
+    // ps_unsafe / quad_or_mask fail.
+    assert!(!vrs_flags_from_ps(&base, Some("e5a6ec7657990b89"), true, false).deferred);
+    assert!(!vrs_flags_from_ps(&base, Some("e5a6ec7657990b89"), false, true).deferred);
+
+    // MSAA fails.
+    let mut msaa = make_deflit();
+    msaa.samples.Count = 2;
+    assert!(!vrs_flags_from_ps(&msaa, Some("e5a6ec7657990b89"), false, false).deferred);
+
+    // n != 2 fails.
+    let mut one_rt = make_deflit();
+    one_rt.targets.NumRenderTargets = 1;
+    assert!(!vrs_flags_from_ps(&one_rt, Some("e5a6ec7657990b89"), false, false).deferred);
+    let mut three_rt = make_deflit();
+    three_rt.targets.NumRenderTargets = 3;
+    three_rt.targets.RTFormats[2] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    assert!(!vrs_flags_from_ps(&three_rt, Some("e5a6ec7657990b89"), false, false).deferred);
+
+    // Integer RT0 fails.
+    let mut int_rt0 = make_deflit();
+    int_rt0.targets.RTFormats[0] = DXGI_FORMAT_R32_UINT;
+    assert!(!vrs_flags_from_ps(&int_rt0, Some("e5a6ec7657990b89"), false, false).deferred);
+}
+
+#[test]
+fn vrs_zprepass_opaque_separates_depth_equal_gbuf_from_post_blended_and_unsafe() {
+    use super::vrs_flags_from_ps;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    let make_zprepass = || {
+        let mut g = state_with(&[[0, 6, 0, 0, PER_VERTEX, 0]]);
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.depth.DepthEnable = true.into();
+        g.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        g.depth.DepthFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        g.depth_format = DXGI_FORMAT_D32_FLOAT;
+        g.targets.NumRenderTargets = 5;
+        for i in 0..5 {
+            g.targets.RTFormats[i] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        }
+        g.samples.Count = 1;
+        g
+    };
+
+    let base = make_zprepass();
+    let f = vrs_flags_from_ps(&base, Some("6695d7f500000000"), false, false);
+    assert!(f.zprepass_opaque);
+    assert!(!f.pso_unsafe);
+    assert!(!f.opaque, "opaque requires depth_write=true");
+    assert!(!f.deferred);
+
+    // DepthFunc == ALWAYS fails.
+    let mut always = make_zprepass();
+    always.depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    assert!(!vrs_flags_from_ps(&always, Some("6695d7f500000000"), false, false).zprepass_opaque);
+
+    // Blended fails (stays 1x1).
+    let mut blended = make_zprepass();
+    blended.blend.RenderTarget[0].BlendEnable = true.into();
+    let fb = vrs_flags_from_ps(&blended, Some("6695d7f500000000"), false, false);
+    assert!(!fb.zprepass_opaque);
+    assert!(!fb.opaque);
+
+    // Depth write goes to `vrs_opaque`, not `vrs_zprepass_opaque`.
+    let mut depth_write = make_zprepass();
+    depth_write.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    let fo = vrs_flags_from_ps(&depth_write, Some("6695d7f500000000"), false, false);
+    assert!(fo.opaque);
+    assert!(!fo.zprepass_opaque);
+
+    // Unlisted screen pass (e.g. post-FX / UI) fails.
+    let mut post = GraphicsState::default();
+    post.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    post.depth.DepthEnable = false.into();
+    post.depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    post.depth.StencilEnable = false.into();
+    post.targets.NumRenderTargets = 1;
+    post.targets.RTFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let fp = vrs_flags_from_ps(&post, Some("6318f66900000000"), false, false);
+    assert!(fp.pso_unsafe);
+    assert!(!fp.zprepass_opaque);
+    assert!(!fp.deferred);
+
+    // KILL / ps_unsafe fails.
+    let fk = vrs_flags_from_ps(&base, Some("b375650500000000"), true, false);
+    assert!(fk.pso_unsafe);
+    assert!(!fk.zprepass_opaque);
+
+    // MSAA fails.
+    let mut msaa = make_zprepass();
+    msaa.samples.Count = 4;
+    assert!(!vrs_flags_from_ps(&msaa, Some("6695d7f500000000"), false, false).zprepass_opaque);
+}

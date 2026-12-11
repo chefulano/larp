@@ -62,6 +62,7 @@ mod fsrfg;
 mod mvfg;
 pub mod capture;
 pub mod console;
+pub(crate) mod vrs;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;

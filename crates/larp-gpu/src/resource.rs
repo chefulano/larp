@@ -322,6 +322,15 @@ pub(crate) fn target_format(format: u32) -> u32 {
     format
 }
 
+/// Returns `(width, height, sample_count)` of a title resource for live VRS safety checks.
+pub(crate) fn target_info(this: This) -> Option<(u64, u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some((d.width, d.height, d.sample_count.max(1)))
+}
+
 /// Whether the host copy of the title texture `this` is in a stand-in
 /// format ([`target_format`]): its texels are not laid out as the title's.
 pub(crate) fn stands_in(this: This) -> bool {

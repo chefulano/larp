@@ -294,6 +294,15 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+/// Whether the active upscaler renders 3D below native output resolution (`scale < 1.0`).
+pub(crate) fn downscaling() -> bool {
+    let cur = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    wanted() && NOT_USED.get().is_none() && upscaler_of(cur) != OWN && f32::from_bits(cur as u32) < 1.0
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {

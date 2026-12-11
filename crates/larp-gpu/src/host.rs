@@ -3316,6 +3316,25 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // Hardware Variable Rate Shading capability (`D3D12_OPTIONS6`): gates `LARP_VRS_POLICY`
+        // emission on `tier >= D3D12_VARIABLE_SHADING_RATE_TIER_1`.
+        let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, (&raw mut o6).cast(), size_of_val(&o6) as u32)
+            .is_ok()
+        {
+            let tier = o6.VariableShadingRateTier.0.max(0) as u32;
+            crate::vrs::set_host_tier(tier);
+            tracing::info!(
+                tier,
+                additional_rates = o6.AdditionalShadingRatesSupported.as_bool(),
+                tile_size = o6.ShadingRateImageTileSize,
+                "host device: variable shading rate (OPTIONS6)"
+            );
+        } else {
+            crate::vrs::set_host_tier(0);
+            tracing::info!(tier = 0, "host device: variable shading rate (OPTIONS6 unsupported)");
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4028,7 +4047,7 @@ impl PlanePass {
 /// nothing of the title's after it, or has the title's state set again
 /// (`HostList::pass_state_left`).
 fn record_plane_pass(
-    list: &ID3D12GraphicsCommandList,
+    list: &ID3D12GraphicsCommandList7,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
 ) {
@@ -4065,6 +4084,9 @@ fn record_plane_pass(
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
+    }
+    if crate::vrs::policy() != crate::vrs::VrsPolicy::Off {
+        crate::vrs::emit(list, crate::vrs::DEFAULT_SHADING_RATE);
     }
     for slice in 0..slices {
         for mip in 0..mips {
@@ -12709,7 +12731,7 @@ impl HostList {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(&self.list7, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });

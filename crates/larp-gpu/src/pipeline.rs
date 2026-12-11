@@ -135,6 +135,11 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Whether a pixel shader carries any mandatory `1x1` VRS safety flag
+    /// (`FixedPosition`, `oMask`, `SampleCoverage`, sample/pull barycentrics,
+    /// `discard`/`KILL_ENABLE`, UAV stores/atomics, POPS ordered sections, or replacement).
+    /// Pure in-memory metadata (zero shader-cache key impact).
+    pub(crate) ps_vrs_unsafe: bool,
 }
 
 impl Shader {
@@ -180,6 +185,7 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        t.ps_vrs_unsafe |= t.replaced;
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -382,6 +388,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        ps_vrs_unsafe: true,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -422,7 +429,11 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    Ok(native_half(host, programs))
+    let mut translated = native_half(host, programs);
+    if quad_masked {
+        translated.ps_vrs_unsafe = true;
+    }
+    Ok(translated)
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
@@ -431,6 +442,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let ps_vrs_unsafe = ps_vrs_unsafe(&programs);
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -445,7 +457,49 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        ps_vrs_unsafe,
+    }
+}
+
+/// Whether a pixel shader has any mandatory `1x1` VRS safety condition
+/// (evaluated purely from console stage metadata and GFX10 instructions without
+/// touching `larp-shader` or any shader cache key). Ambiguous/missing PS
+/// defaults conservatively to `true`.
+fn ps_vrs_unsafe(programs: &[larp_shader::NativeProgram]) -> bool {
+    use larp_shader::gfx10::{Fields, decode};
+    use larp_shader::{HwStage, native::StageIo};
+
+    let Some(ps) = programs.iter().find(|p| p.stage == HwStage::Ps) else {
+        return true;
+    };
+    let StageIo::Ps {
+        input_addr,
+        db_shader_control,
+        ..
+    } = &ps.io
+    else {
+        return true;
+    };
+    let writes_uav = stores(ps) || stores_images(ps);
+    let Ok(code) = decode(&ps.code) else {
+        return true;
+    };
+    let has_pops = code.iter().any(|i| {
+        i.name() == Some("s_setreg_b32")
+            && matches!(
+                i.fields(ps.wave64),
+                Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == crate::vrs::HW_REG_POPS_PACKER
+            )
+    });
+    crate::vrs::ps_header_vrs_unsafe(*input_addr, *db_shader_control, writes_uav, has_pops)
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
