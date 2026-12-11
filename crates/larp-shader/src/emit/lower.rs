@@ -727,6 +727,12 @@ struct Lower<'a> {
     /// Second 2-dword-per-console-wave exchange slot for paired exchanges (`exchange_halves_pair`),
     /// reserved only when total compute LDS stays `<= 8192` dwords (32 KiB).
     exchange_extra: Option<u32>,
+    /// Alternating Bank B exchange slot for 2-bank ping-pong `exchange_halves`, allowing
+    /// consecutive straight-line exchanges in the same block to alternate Bank 0 <-> Bank 1
+    /// and elide trailing WAR `group_sync` barriers.
+    exchange_pingpong: Option<u32>,
+    /// Alternating Bank B slot for paired exchanges (`exchange_halves_pair`).
+    exchange_pingpong_extra: Option<u32>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -766,6 +772,12 @@ struct Lower<'a> {
     pair: Option<V>,
     /// The first dword of the second exchange slot for this thread's console wave.
     pair_extra: Option<V>,
+    /// Entry-block base index for Bank B (`exchange_pingpong`) of this thread's console wave.
+    pair_pp: Option<V>,
+    /// Entry-block base index for Bank B (`exchange_pingpong_extra`) of this thread's console wave.
+    pair_pp_extra: Option<V>,
+    /// Pending WAR-deferred exchange `(dxil_block, bank_0_or_1)` in the current open block.
+    exchange_dirty: Option<(usize, u8)>,
     /// Cached Wave64-emulated ballots `(lo_u32, hi_u32)` by `(ir_block, bool, negated)`,
     /// populated only on the unguarded top-level spine (`span.is_none() && guard_depth == 0`)
     /// or finished `tail[b]` / `entry`.
@@ -4482,6 +4494,38 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PINGPONG_EXCHANGE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_pingpong_exchange(on: Option<bool>) -> Option<bool> {
+    TEST_PINGPONG_EXCHANGE.replace(on)
+}
+
+pub(crate) fn parse_bool_default_on(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether 2-bank ping-pong LDS double-buffering for Wave32-emulated Wave64
+/// `exchange_halves` / `exchange_halves_pair` (`LARP_PINGPONG_EXCHANGE`, default ON;
+/// `=0` rollback) is enabled.
+pub fn pingpong_exchange_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PINGPONG_EXCHANGE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_PINGPONG_EXCHANGE").ok();
+        parse_bool_default_on(raw.as_deref())
+    })
+}
+
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
 /// via [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.
@@ -5019,6 +5063,8 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_extra: Option<u32> = None;
+        let mut exchange_pingpong: Option<u32> = None;
+        let mut exchange_pingpong_extra: Option<u32> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -5206,6 +5252,24 @@ impl<'a> Lower<'a> {
                     exchange_extra = Some(s.lds_dwords);
                     s.lds_dwords += extra;
                 }
+                // Reserve Bank B for 2-bank ping-pong `exchange_halves` (and optional
+                // `exchange_halves_pair`), strictly respecting `MAX_CS_LDS_DWORDS`.
+                if pingpong_exchange_enabled()
+                    && s.lds_dwords
+                        .checked_add(extra)
+                        .is_some_and(|n| n <= MAX_CS_LDS_DWORDS)
+                {
+                    exchange_pingpong = Some(s.lds_dwords);
+                    s.lds_dwords += extra;
+                    if exchange_extra.is_some()
+                        && s.lds_dwords
+                            .checked_add(extra)
+                            .is_some_and(|n| n <= MAX_CS_LDS_DWORDS)
+                    {
+                        exchange_pingpong_extra = Some(s.lds_dwords);
+                        s.lds_dwords += extra;
+                    }
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -5362,9 +5426,14 @@ impl<'a> Lower<'a> {
             own_bits,
             exchange,
             exchange_extra,
+            exchange_pingpong,
+            exchange_pingpong_extra,
             clane: None,
             pair: None,
             pair_extra: None,
+            pair_pp: None,
+            pair_pp_extra: None,
+            exchange_dirty: None,
             wave64_ballots: HashMap::new(),
             guard_depth: 0,
             halves,
@@ -6177,6 +6246,7 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        self.flush_any_exchange();
         debug_assert!(self.mesh_alloc.is_none() || self.mesh_counts.is_some());
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
@@ -6863,12 +6933,12 @@ impl<'a> Lower<'a> {
         let join = self.s.m.new_block();
         let last_start = self.s.m.i32(Self::MEMORY_PAGE_BYTES - 4 * u32::from(count));
         let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
-        self.s.m.terminate(c, Term::CondBr(fits, fast, split));
+        self.terminate_block(c, Term::CondBr(fits, fast, split));
 
         self.cur = fast;
         let words = access(self, handle, byte, 0..count);
         let mut paths = vec![(self.cur, words)];
-        self.s.m.terminate(self.cur, Term::Br(join));
+        self.terminate_block(self.cur, Term::Br(join));
 
         self.cur = split;
         // The last dword is on the second page. Keep the high word from
@@ -6885,7 +6955,7 @@ impl<'a> Lower<'a> {
                 let fits = self.s.m.cmp(c, pred::IULE, within, last_start);
                 let here = self.s.m.new_block();
                 let next_case = self.s.m.new_block();
-                self.s.m.terminate(c, Term::CondBr(fits, here, next_case));
+                self.terminate_block(c, Term::CondBr(fits, here, next_case));
                 self.cur = here;
                 Some(next_case)
             } else {
@@ -6894,7 +6964,7 @@ impl<'a> Lower<'a> {
             let mut words = access(self, handle, byte, 0..first);
             words.extend(access(self, next_handle, next_byte, first..count));
             paths.push((self.cur, words));
-            self.s.m.terminate(self.cur, Term::Br(join));
+            self.terminate_block(self.cur, Term::Br(join));
             if let Some(next_case) = next_case {
                 self.cur = next_case;
             }
@@ -7052,7 +7122,7 @@ impl<'a> Lower<'a> {
                 let first = self.s.raw_buffer_load_i32(head, h, byte, 1, 4, false);
                 let first = self.s.m.extract(head, first, 0);
                 let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
-                self.s.m.terminate(head, Term::Br(pass));
+                self.terminate_block(head, Term::Br(pass));
                 self.cur = pass;
                 let seen = self.s.m.phi(pass, i32t);
                 let n = self.s.m.phi(pass, i32t);
@@ -7078,7 +7148,7 @@ impl<'a> Lower<'a> {
                 let limit = self.s.m.i32(1 << 16);
                 let more = self.s.m.cmp(pass, pred::IULT, n1, limit);
                 let again = self.s.m.bin(pass, Bin::And, lost, more);
-                self.s.m.terminate(pass, Term::CondBr(again, pass, done));
+                self.terminate_block(pass, Term::CondBr(again, pass, done));
                 let zero = self.s.m.i32(0);
                 self.s.m.set_phi(seen, vec![(first, head), (found, pass)]);
                 self.s.m.set_phi(n, vec![(zero, head), (n1, pass)]);
@@ -8039,12 +8109,38 @@ impl<'a> Lower<'a> {
         cl
     }
 
-    /// A group barrier with an LDS fence in `block`.
+    /// A group barrier with an LDS fence in `block`. Also satisfies any pending WAR fence for a
+    /// ping-pong exchange slot in `block`.
     fn group_sync(&mut self, block: usize) {
+        if self.exchange_dirty.is_some_and(|(blk, _)| blk == block) {
+            self.exchange_dirty = None;
+        }
         self.meets.push(self.ir_block(block));
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Emits the deferred trailing WAR `group_sync` for `block` if a ping-pong exchange slot
+    /// is still pending in `block`.
+    fn flush_exchange(&mut self, block: usize) {
+        if self.exchange_dirty.is_some_and(|(blk, _)| blk == block) {
+            self.exchange_dirty = None;
+            self.group_sync(block);
+        }
+    }
+
+    /// Flushes any pending deferred ping-pong WAR barrier across the module.
+    fn flush_any_exchange(&mut self) {
+        if let Some((blk, _)) = self.exchange_dirty.take() {
+            self.group_sync(blk);
+        }
+    }
+
+    /// Flushes any pending ping-pong exchange barrier in `block` before terminating it.
+    fn terminate_block(&mut self, block: usize, term: Term) {
+        self.flush_exchange(block);
+        self.s.m.terminate(block, term);
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -8078,8 +8174,28 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
+        let can_pp = pingpong_exchange_enabled()
+            && at == self.cur
+            && self.s.m.term(at).is_none()
+            && self.guard_depth == 0
+            && self.span.is_none()
+            && self.exchange_pingpong.is_some();
+        let bank = if can_pp {
+            match self.exchange_dirty {
+                Some((blk, prev)) if blk == at => 1 - prev,
+                _ => 0,
+            }
+        } else {
+            self.flush_exchange(at);
+            0
+        };
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let pair = if bank == 1 {
+            let pp = self.exchange_pingpong.expect("checked in can_pp");
+            self.exchange_pair_pp(slot, pp)
+        } else {
+            self.exchange_pair(slot)
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -8094,8 +8210,12 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        if can_pp {
+            self.exchange_dirty = Some((at, bank));
+        } else {
+            // the slots are written again only after every thread read them
+            self.group_sync(at);
+        }
         (lo, hi)
     }
 
@@ -8131,10 +8251,37 @@ impl<'a> Lower<'a> {
         v
     }
 
+    /// The first dword of Bank B (`exchange_pingpong`) for this thread's console wave.
+    fn exchange_pair_pp(&mut self, slot: u32, pp: u32) -> V {
+        if let Some(v) = self.pair_pp {
+            return v;
+        }
+        let pair = self.exchange_pair(slot);
+        let e = self.s.entry;
+        let delta = self.s.m.i32(pp - slot);
+        let v = self.s.m.bin(e, Bin::Add, pair, delta);
+        self.pair_pp = Some(v);
+        v
+    }
+
+    /// The first dword of Bank B's paired slot (`exchange_pingpong_extra`) for this thread's console wave.
+    fn exchange_pair_pp_extra(&mut self, slot: u32, pp_extra: u32) -> V {
+        if let Some(v) = self.pair_pp_extra {
+            return v;
+        }
+        let pair = self.exchange_pair(slot);
+        let e = self.s.entry;
+        let delta = self.s.m.i32(pp_extra - slot);
+        let v = self.s.m.bin(e, Bin::Add, pair, delta);
+        self.pair_pp_extra = Some(v);
+        v
+    }
+
     /// P4-4 (4.1): exchanges two wave-uniform dwords `(a, b)` between the two 32-lane
     /// halves of a console wave64 in a single pair of group barriers (4 -> 2 barriers)
     /// when `exchange_extra` fits within the 32 KiB LDS budget; otherwise falls back
-    /// cleanly to two `exchange_halves` calls.
+    /// cleanly to two `exchange_halves` calls. Also alternates Bank 0 <-> Bank 1 under
+    /// `LARP_PINGPONG_EXCHANGE` when `exchange_pingpong` and `exchange_pingpong_extra` fit.
     fn exchange_halves_pair(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
@@ -8146,8 +8293,35 @@ impl<'a> Lower<'a> {
         let Some(extra) = self.exchange_extra else {
             return (self.exchange_halves(at, a), self.exchange_halves(at, b));
         };
-        let pair_a = self.exchange_pair(slot);
-        let pair_b = self.exchange_pair_extra(slot, extra);
+        let can_pp = pingpong_exchange_enabled()
+            && at == self.cur
+            && self.s.m.term(at).is_none()
+            && self.guard_depth == 0
+            && self.span.is_none()
+            && self.exchange_pingpong.is_some()
+            && self.exchange_pingpong_extra.is_some();
+        let bank = if can_pp {
+            match self.exchange_dirty {
+                Some((blk, prev)) if blk == at => 1 - prev,
+                _ => 0,
+            }
+        } else {
+            self.flush_exchange(at);
+            0
+        };
+        let (pair_a, pair_b) = if bank == 1 {
+            let pp = self.exchange_pingpong.expect("checked in can_pp");
+            let pp_extra = self.exchange_pingpong_extra.expect("checked in can_pp");
+            (
+                self.exchange_pair_pp(slot, pp),
+                self.exchange_pair_pp_extra(slot, pp_extra),
+            )
+        } else {
+            (
+                self.exchange_pair(slot),
+                self.exchange_pair_extra(slot, extra),
+            )
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -8170,7 +8344,11 @@ impl<'a> Lower<'a> {
         let a_hi = self.s.m.load(at, pa1);
         let b_lo = self.s.m.load(at, pb0);
         let b_hi = self.s.m.load(at, pb1);
-        self.group_sync(at);
+        if can_pp {
+            self.exchange_dirty = Some((at, bank));
+        } else {
+            self.group_sync(at);
+        }
         ((a_lo, a_hi), (b_lo, b_hi))
     }
 
@@ -8512,7 +8690,7 @@ impl<'a> Lower<'a> {
             return;
         }
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(self.cur, Term::CondBr(live, then, join));
+        self.terminate_block(self.cur, Term::CondBr(live, then, join));
         self.span = Some(Span { head: self.cur, join, written: Vec::new() });
         self.cur = then;
     }
@@ -8522,7 +8700,7 @@ impl<'a> Lower<'a> {
     fn close_span(&mut self) {
         let Some(span) = self.span.take() else { return };
         let tail = self.cur;
-        self.s.m.terminate(tail, Term::Br(span.join));
+        self.terminate_block(tail, Term::Br(span.join));
         self.cur = span.join;
         for (v, other) in span.written {
             let inside = match self.vals.get(&v) {
@@ -8871,7 +9049,7 @@ impl<'a> Lower<'a> {
     fn begin_guarded(&mut self, guard: Option<V>) -> Option<(usize, usize)> {
         let g = guard?;
         let (then, join) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(self.cur, Term::CondBr(g, then, join));
+        self.terminate_block(self.cur, Term::CondBr(g, then, join));
         let head = self.cur;
         self.cur = then;
         self.guard_depth += 1;
@@ -8885,7 +9063,7 @@ impl<'a> Lower<'a> {
         };
         self.guard_depth -= 1;
         let then = self.cur;
-        self.s.m.terminate(then, Term::Br(join));
+        self.terminate_block(then, Term::Br(join));
         self.cur = join;
         values
             .iter()
@@ -9264,7 +9442,7 @@ impl<'a> Lower<'a> {
             let is_empty = self.s.m.cmp(c_emit, pred::EQ, out_v, zero);
             let empty_ret = self.s.m.new_block();
             let cont = self.s.m.new_block();
-            self.s.m.terminate(c_emit, Term::CondBr(is_empty, empty_ret, cont));
+            self.terminate_block(c_emit, Term::CondBr(is_empty, empty_ret, cont));
             self.s.m.terminate(empty_ret, Term::Ret);
             self.cur = cont;
         }
@@ -10179,14 +10357,14 @@ impl<'a> Lower<'a> {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
         let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(pre, Term::Br(lp));
+        self.terminate_block(pre, Term::Br(lp));
         let i32t = self.s.t.i32;
         let old = self.s.m.phi(lp, i32t);
         let new = self.s.m.bin(lp, Bin::Add, old, data);
         let prev = self.s.m.cmpxchg(lp, p, old, new);
         let done = self.s.m.cmp(lp, pred::EQ, prev, old);
         self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
-        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.terminate_block(lp, Term::CondBr(done, exit, lp));
         self.cur = exit;
         old
     }
@@ -10206,7 +10384,7 @@ impl<'a> Lower<'a> {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
         let (lp, exit) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(pre, Term::Br(lp));
+        self.terminate_block(pre, Term::Br(lp));
         let i32t = self.s.t.i32;
         let old = self.s.m.phi(lp, i32t);
         self.cur = lp;
@@ -10214,7 +10392,7 @@ impl<'a> Lower<'a> {
         let prev = self.s.m.cmpxchg(lp, p, old, new);
         let done = self.s.m.cmp(lp, pred::EQ, prev, old);
         self.s.m.set_phi(old, vec![(init, pre), (prev, lp)]);
-        self.s.m.terminate(lp, Term::CondBr(done, exit, lp));
+        self.terminate_block(lp, Term::CondBr(done, exit, lp));
         self.cur = exit;
         old
     }
@@ -10341,6 +10519,9 @@ impl<'a> Lower<'a> {
         if lds_barrier {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
+            if self.exchange_dirty.is_some_and(|(blk, _)| blk == self.cur) {
+                self.exchange_dirty = None;
+            }
             self.meets.push(b);
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
@@ -10367,6 +10548,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            self.flush_exchange(self.cur);
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
         let r = match &inst.fields {
@@ -10383,6 +10565,9 @@ impl<'a> Lower<'a> {
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
                 let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                if self.exchange_dirty.is_some_and(|(blk, _)| blk == self.cur) {
+                    self.exchange_dirty = None;
+                }
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -10400,6 +10585,7 @@ impl<'a> Lower<'a> {
             // program where its results are needed, and two trace programs
             // came out without their test that way.
             Fields::Image { .. } if name.starts_with("image_bvh") => {
+                self.flush_exchange(self.cur);
                 return self
                     .bvh(inst, b, i)
                     .map_err(|why| unsupported(offset, why));
@@ -10505,6 +10691,9 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
+        if self.exchange_dirty.is_some_and(|(blk, _)| blk == self.cur) {
+            self.exchange_dirty = None;
+        }
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
@@ -17422,8 +17611,8 @@ impl<'a> Lower<'a> {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
                     let [on_typed, on_uint, on_sint, on_raw, join] = [(); 5].map(|()| self.s.m.new_block());
-                    self.s.m.terminate(self.cur, Term::CondBr(typed, on_typed, on_raw));
-                    self.s.m.terminate(on_typed, Term::CondBr(signed, on_sint, on_uint));
+                    self.terminate_block(self.cur, Term::CondBr(typed, on_typed, on_raw));
+                    self.terminate_block(on_typed, Term::CondBr(signed, on_sint, on_uint));
                     // One 32-bit integer a element, of the view's sign: a
                     // handle of the other is a mismatch of its own ("Component
                     // Type Expected: UINT, Component Type In Descriptor: SINT").
@@ -17433,12 +17622,12 @@ impl<'a> Lower<'a> {
                         let th = self.handle(site, src, false, (10 | 0x1000, component))?;
                         let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
                         ends.push((r, self.cur));
-                        self.s.m.terminate(self.cur, Term::Br(join));
+                        self.terminate_block(self.cur, Term::Br(join));
                     }
                     self.cur = on_raw;
                     let r = self.buffer_atomic(op, h, coords, &vals);
                     ends.push((r, self.cur));
-                    self.s.m.terminate(self.cur, Term::Br(join));
+                    self.terminate_block(self.cur, Term::Br(join));
                     self.cur = join;
                     let i32t = self.s.t.i32;
                     let phi = self.s.m.phi(join, i32t);
@@ -18169,7 +18358,7 @@ impl<'a> Lower<'a> {
             // (a back edge with the loop report ends in a later block: `count_iteration`)
             self.tail[b] = Some(self.cur);
         }
-        self.s.m.terminate(self.cur, term);
+        self.terminate_block(self.cur, term);
         Ok(())
     }
 
@@ -19902,5 +20091,146 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+
+    #[test]
+    fn pingpong_exchange_halves_reduces_barriers_and_flushes_at_boundaries() {
+        use super::{
+            Bin, Fixed, Lower, Parts, TEST_HOST_WAVE32, Term, parse_bool_default_on,
+            set_test_pingpong_exchange,
+        };
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+        use std::collections::HashSet;
+
+        assert!(parse_bool_default_on(None));
+        assert!(parse_bool_default_on(Some("1")));
+        assert!(parse_bool_default_on(Some("on")));
+        assert!(!parse_bool_default_on(Some("0")));
+        assert!(!parse_bool_default_on(Some("off")));
+        assert!(!parse_bool_default_on(Some("false")));
+        assert!(!parse_bool_default_on(Some("no")));
+
+        let run_case = |pp_on: bool, drive: &dyn Fn(&mut Lower<'_>)| -> (usize, usize) {
+            let prev_pp = set_test_pingpong_exchange(Some(pp_on));
+            let prev_wave32 = TEST_HOST_WAVE32.replace(Some(true));
+            // 64-thread Wave64 CS with cross-half `v_mbcnt_lo_u32_b32 v1, -1, 0` (VOP3 op=0x365)
+            // under host max wave 32 -> reserves `halves` + `exchange` (+ Bank B when pp_on).
+            let words: [u32; 3] = [
+                0x35 << 26 | 0x365 << 16 | 1, // v_mbcnt_lo_u32_b32 v1, -1, 0 (dword0)
+                (0x80 << 9) | 0xC1,           // src0=-1 (0xC1), src1=0 (0x80)
+                0xBF81_0000,                  // s_endpgm
+            ];
+            let mut code = Vec::with_capacity(words.len() * 4);
+            for w in words {
+                code.extend_from_slice(&w.to_le_bytes());
+            }
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                code,
+                wave64: true,
+                vgprs: 4,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [64, 1, 1],
+                }),
+            };
+            let prog = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+            let st = crate::structure::structure(&prog).expect("structure");
+            let res = crate::resource::track(&prog, &native.layout, native.stage, Some(&st))
+                .expect("resource");
+            let io = crate::io::raise(&prog, &native).expect("io");
+            let parts = Parts {
+                p: &prog,
+                st: &st,
+                res: &res,
+                io: &io,
+                native: &native,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let fixed = Fixed::new(&parts);
+            let bad = HashMap::new();
+            let empty = HashSet::new();
+            let mut l = Lower::new(&parts, &fixed, &bad, &empty, &empty, &empty);
+            l.cur = l.s.entry;
+            drive(&mut l);
+            let barriers = l.s.m.count_dx_op("dx.op.barrier");
+            let lds = l.s.lds_dwords as usize;
+            TEST_HOST_WAVE32.set(prev_wave32);
+            set_test_pingpong_exchange(prev_pp);
+            (barriers, lds)
+        };
+
+        // 1. Four straight-line `exchange_halves` in one block:
+        //    OFF: 1 (wave_base) + 4*2 = 9 barriers;
+        //    ON:  1 (wave_base) + 4 + 1 (deferred flush at block exit) = 6 barriers (3 saved).
+        let straight_line = |l: &mut Lower<'_>| {
+            let mut v = l.wave_base().expect("wave_base allocated");
+            for _ in 0..4 {
+                let (lo, hi) = l.exchange_halves(l.cur, v);
+                v = l.s.m.bin(l.cur, Bin::Add, lo, hi);
+            }
+            l.terminate_block(l.cur, Term::Ret);
+        };
+        let (bar_off, lds_off) = run_case(false, &straight_line);
+        let (bar_on, lds_on) = run_case(true, &straight_line);
+        assert_eq!(bar_off, 9, "expected 9 barriers with pingpong off");
+        assert_eq!(bar_on, 6, "expected 6 barriers with pingpong on");
+        assert!(lds_on > lds_off, "ping-pong should reserve Bank B in LDS");
+
+        // 2. Explicit `group_sync` satisfies a pending WAR fence without a duplicate flush at exit:
+        //    1 (wave_base) + 1 (exchange read barrier) + 1 (explicit group_sync) = 3 barriers.
+        let explicit_sync = |l: &mut Lower<'_>| {
+            let v = l.wave_base().expect("wave_base allocated");
+            let _ = l.exchange_halves(l.cur, v);
+            assert!(l.exchange_dirty.is_some());
+            l.group_sync(l.cur);
+            assert!(l.exchange_dirty.is_none());
+            l.terminate_block(l.cur, Term::Ret);
+        };
+        let (bar_sync_on, _) = run_case(true, &explicit_sync);
+        assert_eq!(bar_sync_on, 3, "explicit group_sync must clear pending ping-pong flush");
+
+        // 3. Block/loop boundary (`terminate_block` into a loop block) flushes pending WAR barrier
+        //    before entering the loop, and the loop flushes before its back-edge:
+        //    entry: 1 (wave_base) + 1 (exchange) + 1 (flush on Br(lp)) = 3
+        //    lp:    1 (exchange) + 1 (flush on CondBr) = 2 -> total 5 barriers.
+        let loop_boundary = |l: &mut Lower<'_>| {
+            let v = l.wave_base().expect("wave_base allocated");
+            let _ = l.exchange_halves(l.cur, v);
+            let lp = l.s.m.new_block();
+            let exit = l.s.m.new_block();
+            l.terminate_block(l.cur, Term::Br(lp));
+            assert!(l.exchange_dirty.is_none(), "branch into loop must flush pending exchange");
+            l.cur = lp;
+            let (lo, _) = l.exchange_halves(l.cur, v);
+            let zero = l.s.m.i32(0);
+            let more = l.s.m.cmp(l.cur, super::pred::NE, lo, zero);
+            l.terminate_block(l.cur, Term::CondBr(more, lp, exit));
+            assert!(l.exchange_dirty.is_none(), "loop back-edge must flush pending exchange");
+            l.cur = exit;
+            l.terminate_block(l.cur, Term::Ret);
+        };
+        let (bar_loop_on, _) = run_case(true, &loop_boundary);
+        let (bar_loop_off, _) = run_case(false, &loop_boundary);
+        assert_eq!(bar_loop_on, 5);
+        assert_eq!(bar_loop_off, 5);
+
+        // 4. Paired `exchange_halves_pair`: 2 straight-line pairs take 1 + 2 + 1 = 4 barriers ON
+        //    vs 1 + 4 = 5 barriers OFF.
+        let paired = |l: &mut Lower<'_>| {
+            let v = l.wave_base().expect("wave_base allocated");
+            let ((a0, _), (b0, _)) = l.exchange_halves_pair(l.cur, v, v);
+            let _ = l.exchange_halves_pair(l.cur, a0, b0);
+            l.terminate_block(l.cur, Term::Ret);
+        };
+        let (bar_pair_off, _) = run_case(false, &paired);
+        let (bar_pair_on, _) = run_case(true, &paired);
+        assert_eq!(bar_pair_off, 5);
+        assert_eq!(bar_pair_on, 4);
     }
 }

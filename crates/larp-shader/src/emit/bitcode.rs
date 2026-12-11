@@ -1727,6 +1727,18 @@ impl Module {
         self.blocks[block].term
     }
 
+    #[cfg(test)]
+    pub(crate) fn count_dx_op(&self, name: &str) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&id| match &self.insts[id as usize].op {
+                Op::Call(f, _) => self.funcs[*f as usize].name == name,
+                _ => false,
+            })
+            .count()
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
