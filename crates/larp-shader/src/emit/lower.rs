@@ -4482,6 +4482,39 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PEEL_GUARDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn set_test_peel_guards(on: Option<bool>) -> Option<bool> {
+    TEST_PEEL_GUARDS.replace(on)
+}
+
+pub(crate) fn parse_bool_default_on(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether compute-shader-only demand-side guard-select peeling (`LARP_PEEL_GUARDS`,
+/// default ON; `=0` rollback) is enabled. Strictly applied only to `HwStage::Cs` in
+/// `Shader::finish()`.
+pub fn peel_guards_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PEEL_GUARDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("LARP_PEEL_GUARDS").ok();
+        parse_bool_default_on(raw.as_deref())
+    })
+}
+
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
 /// bit 2: med3 clamp). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
 /// via [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.

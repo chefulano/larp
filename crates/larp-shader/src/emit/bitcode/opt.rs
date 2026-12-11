@@ -342,6 +342,25 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    idom: Vec<usize>,
+    /// Euler-tour entry/exit timestamps on the dominator tree for O(1) dominance queries.
+    dom_in: Vec<u32>,
+    dom_out: Vec<u32>,
+}
+
+impl Tree {
+    #[inline]
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        self.dom_in[a] != u32::MAX
+            && self.dom_in[b] != u32::MAX
+            && self.dom_in[a] <= self.dom_in[b]
+            && self.dom_out[b] <= self.dom_out[a]
+    }
+
+    #[inline]
+    fn strictly_dominates(&self, a: usize, b: usize) -> bool {
+        a != b && self.dominates(a, b)
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -468,7 +487,14 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    #[cfg(test)]
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_with(passes, false);
+    }
+
+    /// Runs the clean-up passes named in `passes`, optionally enabling
+    /// compute-shader-only demand-side `peel_guards`.
+    pub(crate) fn optimise_with(&mut self, passes: u32, peel_guards: bool) {
         let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -491,6 +517,9 @@ impl Module {
                     changed |= self.retype_float_phis();
                     let pruned = self.prune();
                     changed |= pruned;
+                    if peel_guards && passes & FACTS != 0 {
+                        changed |= self.peel_guards();
+                    }
                     if changed {
                         dead_clean = false;
                     }
@@ -505,6 +534,11 @@ impl Module {
                         dead_clean = false;
                     }
                     changed |= simplified;
+                } else if peel_guards && passes & FACTS != 0 {
+                    changed |= self.peel_guards();
+                    if changed {
+                        dead_clean = false;
+                    }
                 } else if changed {
                     dead_clean = false;
                 }
@@ -619,10 +653,34 @@ impl Module {
         for &b in &order[1..] {
             children[idom[b]].push(b);
         }
+        let mut dom_in = vec![u32::MAX; n];
+        let mut dom_out = vec![u32::MAX; n];
+        if n > 0 {
+            let mut time = 0u32;
+            let mut tour = vec![(0usize, 0usize)];
+            dom_in[0] = time;
+            time += 1;
+            while let Some(top) = tour.last_mut() {
+                let (b, idx) = *top;
+                if idx < children[b].len() {
+                    top.1 += 1;
+                    let c = children[b][idx];
+                    dom_in[c] = time;
+                    time += 1;
+                    tour.push((c, 0));
+                } else {
+                    dom_out[b] = time;
+                    tour.pop();
+                }
+            }
+        }
         Tree {
             order,
             children,
             preds,
+            idom,
+            dom_in,
+            dom_out,
         }
     }
 
@@ -3062,6 +3120,678 @@ impl Module {
         }
 
         any_changed
+    }
+
+    /// Whether a `dx.op.*` call is strictly pure, non-trapping, and lane-local
+    /// (reads no memory, no other lane in the wave or quad, and has no side effects).
+    fn is_lane_local_pure_call(&self, f: u32, args: &[V]) -> bool {
+        let func = &self.funcs[f as usize];
+        if func.attr != Some(Attr::ReadNone) {
+            return false;
+        }
+        let name = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+        if name.starts_with("unary.") {
+            // Exclude quad derivatives (`DerivCoarseX..DerivFineY`, opcodes 83..=86).
+            let Some(&op_v) = args.first() else {
+                return false;
+            };
+            let Some((_, op_code)) = self.int_k(op_v) else {
+                return false;
+            };
+            return (6..=30).contains(&op_code);
+        }
+        name.starts_with("unaryBits.")
+            || name.starts_with("binary.")
+            || name.starts_with("binaryWithCarryOrBorrow.")
+            || name.starts_with("tertiary.")
+            || name.starts_with("isSpecialFloat.")
+            || name.starts_with("dot")
+            || matches!(
+                name,
+                "legacyF16ToF32" | "legacyF32ToF16" | "makeDouble.f64" | "splitDouble.f64"
+            )
+    }
+
+    /// Whether instruction `i` is a pure, non-trapping, lane-local value computation
+    /// whose output only matters in the lanes where its consumers observe it.
+    fn is_pure_lane_local(&self, i: u32) -> bool {
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            Op::Bin(bin, _, _) => {
+                matches!(
+                    self.types[inst.ty.0 as usize],
+                    TypeDef::Float | TypeDef::Double
+                ) || !matches!(bin, Bin::UDiv | Bin::SDiv | Bin::URem)
+            }
+            Op::Cast(..) | Op::Cmp(..) | Op::Extract(..) => true,
+            Op::Call(f, args) => self.is_lane_local_pure_call(*f, args),
+            _ => false,
+        }
+    }
+
+    /// Normalizes a boolean predicate `(v, holds)` by peeling logical-not (`xor x, true`).
+    fn norm_guard(&self, mut v: V, mut holds: bool) -> Option<(u32, bool)> {
+        for _ in 0..4 {
+            let V::Inst(i) = v else { return None };
+            if let Op::Bin(Bin::Xor, a, b) = self.insts[i as usize].op {
+                if self.int_k(b).is_some_and(|(bits, k)| bits == 1 && k == 1) {
+                    v = a;
+                    holds = !holds;
+                    continue;
+                }
+                if self.int_k(a).is_some_and(|(bits, k)| bits == 1 && k == 1) {
+                    v = b;
+                    holds = !holds;
+                    continue;
+                }
+            }
+            return Some((i, holds));
+        }
+        match v {
+            V::Inst(i) => Some((i, holds)),
+            _ => None,
+        }
+    }
+
+    /// Whether knowing `(have_id == have_holds)` mathematically implies `(want_id == want_holds)`.
+    fn guard_implies(
+        &self,
+        have_id: u32,
+        have_holds: bool,
+        want_id: u32,
+        want_holds: bool,
+        depth: u32,
+    ) -> bool {
+        if have_id == want_id {
+            return have_holds == want_holds;
+        }
+        if depth == 0 {
+            return false;
+        }
+        match self.insts[have_id as usize].op {
+            Op::Bin(Bin::And, a, b) if have_holds => {
+                if let Some((ai, ah)) = self.norm_guard(a, true)
+                    && self.guard_implies(ai, ah, want_id, want_holds, depth - 1)
+                {
+                    return true;
+                }
+                if let Some((bi, bh)) = self.norm_guard(b, true)
+                    && self.guard_implies(bi, bh, want_id, want_holds, depth - 1)
+                {
+                    return true;
+                }
+                false
+            }
+            Op::Bin(Bin::Or, a, b) if have_holds => {
+                let Some((ai, ah)) = self.norm_guard(a, true) else {
+                    return false;
+                };
+                let Some((bi, bh)) = self.norm_guard(b, true) else {
+                    return false;
+                };
+                self.guard_implies(ai, ah, want_id, want_holds, depth - 1)
+                    && self.guard_implies(bi, bh, want_id, want_holds, depth - 1)
+            }
+            Op::Bin(Bin::Or, a, b) if !have_holds => {
+                if let Some((ai, ah)) = self.norm_guard(a, false)
+                    && self.guard_implies(ai, ah, want_id, want_holds, depth - 1)
+                {
+                    return true;
+                }
+                if let Some((bi, bh)) = self.norm_guard(b, false)
+                    && self.guard_implies(bi, bh, want_id, want_holds, depth - 1)
+                {
+                    return true;
+                }
+                false
+            }
+            Op::Bin(Bin::And, a, b) if !have_holds => {
+                let Some((ai, ah)) = self.norm_guard(a, false) else {
+                    return false;
+                };
+                let Some((bi, bh)) = self.norm_guard(b, false) else {
+                    return false;
+                };
+                self.guard_implies(ai, ah, want_id, want_holds, depth - 1)
+                    && self.guard_implies(bi, bh, want_id, want_holds, depth - 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Demand-side guard-select peeling (`FACTS`, CS-only via `LARP_PEEL_GUARDS`):
+    /// eliminates redundant intermediate `select(g, new, old)` instructions and implied
+    /// `i1` `and`/`or` guard checks inside predicated EXEC spans whose results are only
+    /// consumed under the same (or strictly stronger) guard set.
+    ///
+    /// Exact for every input: no memory access, wave/quad op, or side effect is ever
+    /// peeled or speculated.
+    fn peel_guards(&mut self) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Demand {
+            Unvisited,
+            Under(u32),
+            Always,
+        }
+
+        struct FactInterner {
+            sets: Vec<Vec<(u32, bool)>>,
+            index: FxHashMap<Vec<(u32, bool)>, u32>,
+        }
+
+        impl FactInterner {
+            fn new() -> Self {
+                Self {
+                    sets: Vec::new(),
+                    index: FxHashMap::default(),
+                }
+            }
+
+            fn intern(&mut self, mut items: Vec<(u32, bool)>) -> Demand {
+                if items.is_empty() {
+                    return Demand::Always;
+                }
+                items.sort_unstable();
+                items.dedup();
+                if let Some(&id) = self.index.get(&items) {
+                    return Demand::Under(id);
+                }
+                let id = self.sets.len() as u32;
+                self.index.insert(items.clone(), id);
+                self.sets.push(items);
+                Demand::Under(id)
+            }
+
+            fn set_implies(
+                &self,
+                this: &Module,
+                set_id: u32,
+                want_id: u32,
+                want_holds: bool,
+            ) -> bool {
+                for &(hi, hh) in &self.sets[set_id as usize] {
+                    if this.guard_implies(hi, hh, want_id, want_holds, 6) {
+                        return true;
+                    }
+                }
+                false
+            }
+
+            fn meet(&mut self, this: &Module, a: Demand, b: Demand) -> Demand {
+                match (a, b) {
+                    (Demand::Unvisited, x) | (x, Demand::Unvisited) => x,
+                    (Demand::Always, _) | (_, Demand::Always) => Demand::Always,
+                    (Demand::Under(sa), Demand::Under(sb)) if sa == sb => Demand::Under(sa),
+                    (Demand::Under(sa), Demand::Under(sb)) => {
+                        let mut out = Vec::new();
+                        for &(ai, ah) in &self.sets[sa as usize] {
+                            if self.set_implies(this, sb, ai, ah) {
+                                out.push((ai, ah));
+                            }
+                        }
+                        for &(bi, bh) in &self.sets[sb as usize] {
+                            if self.set_implies(this, sa, bi, bh) {
+                                out.push((bi, bh));
+                            }
+                        }
+                        self.intern(out)
+                    }
+                }
+            }
+
+            fn narrow_and(&mut self, this: &Module, d: Demand, g: V, holds: bool) -> Demand {
+                if d == Demand::Unvisited {
+                    return Demand::Unvisited;
+                }
+                let Some((gi, gh)) = this.norm_guard(g, holds) else {
+                    return d;
+                };
+                match d {
+                    Demand::Unvisited => Demand::Unvisited,
+                    Demand::Always => self.intern(vec![(gi, gh)]),
+                    Demand::Under(sid) => {
+                        if self.set_implies(this, sid, gi, gh) {
+                            return Demand::Under(sid);
+                        }
+                        let mut out = self.sets[sid as usize].clone();
+                        out.push((gi, gh));
+                        self.intern(out)
+                    }
+                }
+            }
+
+            fn filter_dominating(
+                &mut self,
+                this: &Module,
+                tree: &Tree,
+                def_block: &[usize],
+                b: usize,
+                d: Demand,
+            ) -> Demand {
+                let Demand::Under(sid) = d else {
+                    return d;
+                };
+                fn collect_dom(
+                    this: &Module,
+                    tree: &Tree,
+                    def_block: &[usize],
+                    b: usize,
+                    gi: u32,
+                    gh: bool,
+                    depth: u32,
+                    out: &mut Vec<(u32, bool)>,
+                ) {
+                    let db = def_block[gi as usize];
+                    if db != usize::MAX && tree.strictly_dominates(db, b) {
+                        out.push((gi, gh));
+                        return;
+                    }
+                    if depth == 0 {
+                        return;
+                    }
+                    match this.insts[gi as usize].op {
+                        Op::Bin(Bin::And, x, y) if gh => {
+                            if let Some((xi, xh)) = this.norm_guard(x, true) {
+                                collect_dom(this, tree, def_block, b, xi, xh, depth - 1, out);
+                            }
+                            if let Some((yi, yh)) = this.norm_guard(y, true) {
+                                collect_dom(this, tree, def_block, b, yi, yh, depth - 1, out);
+                            }
+                        }
+                        Op::Bin(Bin::Or, x, y) if !gh => {
+                            if let Some((xi, xh)) = this.norm_guard(x, false) {
+                                collect_dom(this, tree, def_block, b, xi, xh, depth - 1, out);
+                            }
+                            if let Some((yi, yh)) = this.norm_guard(y, false) {
+                                collect_dom(this, tree, def_block, b, yi, yh, depth - 1, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let src = self.sets[sid as usize].clone();
+                let mut out = Vec::with_capacity(src.len());
+                for (gi, gh) in src {
+                    collect_dom(this, tree, def_block, b, gi, gh, 5, &mut out);
+                }
+                self.intern(out)
+            }
+        }
+
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n_insts = self.insts.len();
+        let mut def_block = vec![usize::MAX; n_insts];
+        let mut inst_rank = vec![u32::MAX; n_insts];
+        let mut rank = 0u32;
+        let mut has_select = false;
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in blk.phis.iter().chain(&blk.body) {
+                def_block[i as usize] = b;
+                inst_rank[i as usize] = rank;
+                rank += 1;
+                if matches!(self.insts[i as usize].op, Op::Select(..)) {
+                    has_select = true;
+                }
+            }
+        }
+        if !has_select {
+            return false;
+        }
+
+        let mut interner = FactInterner::new();
+        let mut block_guard = vec![Demand::Always; self.blocks.len()];
+        for &b in &tree.order {
+            if b == 0 {
+                block_guard[b] = Demand::Always;
+                continue;
+            }
+            let base = block_guard[tree.idom[b]];
+            if tree.preds[b].len() == 1 {
+                let p = tree.preds[b][0];
+                if let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
+                    && t != f
+                {
+                    let holds = b == t;
+                    block_guard[b] = interner.narrow_and(self, base, c, holds);
+                    continue;
+                }
+            }
+            block_guard[b] = base;
+        }
+
+        let mut demand = vec![Demand::Unvisited; n_insts];
+        let push = |this: &Self,
+                    interner: &mut FactInterner,
+                    demand: &mut [Demand],
+                    v: V,
+                    d: Demand,
+                    changed: &mut bool| {
+            if let V::Inst(idx) = v {
+                let old = demand[idx as usize];
+                let new = interner.meet(this, old, d);
+                if new != old {
+                    demand[idx as usize] = new;
+                    *changed = true;
+                }
+            }
+        };
+
+        let is_lane_local_nonpure = |this: &Self, i: u32| -> bool {
+            match &this.insts[i as usize].op {
+                Op::Gep(..) | Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
+                Op::Call(f, _) => {
+                    if effects[*f as usize] == Effect::Lanes {
+                        return false;
+                    }
+                    let name = this.funcs[*f as usize].name.as_str();
+                    let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                    !name.starts_with("wave")
+                        && !name.starts_with("quad")
+                        && !name.starts_with("sample")
+                        && !name.starts_with("calculateLOD")
+                        && !name.starts_with("deriv")
+                        && !name.starts_with("unary.")
+                }
+                _ => false,
+            }
+        };
+
+        let mut seed_changed = false;
+        for &b in &tree.order {
+            let bg = block_guard[b];
+            let blk = &self.blocks[b];
+            for &i in &blk.body {
+                if self.has_effect(&effects, i) {
+                    let root_d = if is_lane_local_nonpure(self, i) {
+                        bg
+                    } else {
+                        Demand::Always
+                    };
+                    push(
+                        self,
+                        &mut interner,
+                        &mut demand,
+                        V::Inst(i),
+                        root_d,
+                        &mut seed_changed,
+                    );
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = blk.term {
+                push(self, &mut interner, &mut demand, c, bg, &mut seed_changed);
+            }
+        }
+
+        let mut converged = false;
+        for _ in 0..10 {
+            let mut changed = false;
+            for &b in tree.order.iter().rev() {
+                let bg = block_guard[b];
+                let blk = &self.blocks[b];
+                for &i in blk.body.iter().rev() {
+                    let d = demand[i as usize];
+                    if d == Demand::Unvisited {
+                        continue;
+                    }
+                    let is_i1 = self.types[self.insts[i as usize].ty.0 as usize] == TypeDef::Int(1);
+                    match &self.insts[i as usize].op {
+                        &Op::Select(g, t, f) => {
+                            if let Demand::Under(sid) = d
+                                && let Some((gi, gh)) = self.norm_guard(g, true)
+                            {
+                                if interner.set_implies(self, sid, gi, gh) {
+                                    push(self, &mut interner, &mut demand, t, d, &mut changed);
+                                    continue;
+                                }
+                                if interner.set_implies(self, sid, gi, !gh) {
+                                    push(self, &mut interner, &mut demand, f, d, &mut changed);
+                                    continue;
+                                }
+                            }
+                            push(self, &mut interner, &mut demand, g, d, &mut changed);
+                            let dt = interner.narrow_and(self, d, g, true);
+                            let df = interner.narrow_and(self, d, g, false);
+                            push(self, &mut interner, &mut demand, t, dt, &mut changed);
+                            push(self, &mut interner, &mut demand, f, df, &mut changed);
+                        }
+                        &Op::Bin(Bin::And, a, b_op) if is_i1 => {
+                            if let Demand::Under(sid) = d {
+                                let a_t = self.norm_guard(a, true).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                let a_f = self.norm_guard(a, false).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                let b_t = self.norm_guard(b_op, true).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                let b_f = self.norm_guard(b_op, false).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                if a_f || b_f || (a_t && b_t) {
+                                    continue;
+                                }
+                                if a_t {
+                                    push(self, &mut interner, &mut demand, b_op, d, &mut changed);
+                                    continue;
+                                }
+                                if b_t {
+                                    push(self, &mut interner, &mut demand, a, d, &mut changed);
+                                    continue;
+                                }
+                            }
+                            let ra = self
+                                .norm_guard(a, true)
+                                .map_or(u32::MAX, |(gi, _)| inst_rank[gi as usize]);
+                            let rb = self
+                                .norm_guard(b_op, true)
+                                .map_or(u32::MAX, |(gi, _)| inst_rank[gi as usize]);
+                            if ra < rb && ra != u32::MAX {
+                                push(self, &mut interner, &mut demand, a, d, &mut changed);
+                                let db = interner.narrow_and(self, d, a, true);
+                                push(self, &mut interner, &mut demand, b_op, db, &mut changed);
+                            } else if rb < ra && rb != u32::MAX {
+                                push(self, &mut interner, &mut demand, b_op, d, &mut changed);
+                                let da = interner.narrow_and(self, d, b_op, true);
+                                push(self, &mut interner, &mut demand, a, da, &mut changed);
+                            } else {
+                                push(self, &mut interner, &mut demand, a, d, &mut changed);
+                                push(self, &mut interner, &mut demand, b_op, d, &mut changed);
+                            }
+                        }
+                        &Op::Bin(Bin::Or, a, b_op) if is_i1 => {
+                            if let Demand::Under(sid) = d {
+                                let a_t = self.norm_guard(a, true).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                let a_f = self.norm_guard(a, false).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                let b_t = self.norm_guard(b_op, true).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                let b_f = self.norm_guard(b_op, false).is_some_and(|(gi, gh)| {
+                                    interner.set_implies(self, sid, gi, gh)
+                                });
+                                if a_t || b_t || (a_f && b_f) {
+                                    continue;
+                                }
+                                if a_f {
+                                    push(self, &mut interner, &mut demand, b_op, d, &mut changed);
+                                    continue;
+                                }
+                                if b_f {
+                                    push(self, &mut interner, &mut demand, a, d, &mut changed);
+                                    continue;
+                                }
+                            }
+                            let ra = self
+                                .norm_guard(a, false)
+                                .map_or(u32::MAX, |(gi, _)| inst_rank[gi as usize]);
+                            let rb = self
+                                .norm_guard(b_op, false)
+                                .map_or(u32::MAX, |(gi, _)| inst_rank[gi as usize]);
+                            if ra < rb && ra != u32::MAX {
+                                push(self, &mut interner, &mut demand, a, d, &mut changed);
+                                let db = interner.narrow_and(self, d, a, false);
+                                push(self, &mut interner, &mut demand, b_op, db, &mut changed);
+                            } else if rb < ra && rb != u32::MAX {
+                                push(self, &mut interner, &mut demand, b_op, d, &mut changed);
+                                let da = interner.narrow_and(self, d, b_op, false);
+                                push(self, &mut interner, &mut demand, a, da, &mut changed);
+                            } else {
+                                push(self, &mut interner, &mut demand, a, d, &mut changed);
+                                push(self, &mut interner, &mut demand, b_op, d, &mut changed);
+                            }
+                        }
+                        op if self.is_pure_lane_local(i) => {
+                            for_each_operand(op, |v| {
+                                push(self, &mut interner, &mut demand, v, d, &mut changed);
+                            });
+                        }
+                        op => {
+                            let op_d = if is_lane_local_nonpure(self, i) {
+                                bg
+                            } else {
+                                Demand::Always
+                            };
+                            for_each_operand(op, |v| {
+                                push(self, &mut interner, &mut demand, v, op_d, &mut changed);
+                            });
+                        }
+                    }
+                }
+                for &p in &blk.phis {
+                    let d = demand[p as usize];
+                    if d == Demand::Unvisited {
+                        continue;
+                    }
+                    let phi_d = interner.filter_dominating(self, &tree, &def_block, b, d);
+                    if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                        for &(v, _) in incoming {
+                            push(self, &mut interner, &mut demand, v, phi_d, &mut changed);
+                        }
+                    }
+                }
+            }
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            return false;
+        }
+
+        let mut repl: Vec<Option<V>> = vec![None; n_insts];
+        let mut any = false;
+        let mut c_true: Option<V> = None;
+        let mut c_false: Option<V> = None;
+        for &b in &tree.order {
+            for k in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[k];
+                let Demand::Under(sid) = demand[i as usize] else {
+                    continue;
+                };
+                let ty = self.insts[i as usize].ty;
+                let is_i1 = self.types[ty.0 as usize] == TypeDef::Int(1);
+                match self.insts[i as usize].op {
+                    Op::Select(g, t, f) => {
+                        let Some((gi, gh)) = self.norm_guard(g, true) else {
+                            continue;
+                        };
+                        if interner.set_implies(self, sid, gi, gh) {
+                            repl[i as usize] = Some(t);
+                            any = true;
+                        } else if interner.set_implies(self, sid, gi, !gh) {
+                            repl[i as usize] = Some(f);
+                            any = true;
+                        }
+                    }
+                    Op::Bin(Bin::And, a, b_op) if is_i1 => {
+                        let a_t = self
+                            .norm_guard(a, true)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        let a_f = self
+                            .norm_guard(a, false)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        let b_t = self
+                            .norm_guard(b_op, true)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        let b_f = self
+                            .norm_guard(b_op, false)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        if a_f || b_f {
+                            let z = *c_false.get_or_insert_with(|| self.bool(false));
+                            repl[i as usize] = Some(z);
+                            any = true;
+                        } else if a_t && b_t {
+                            let one = *c_true.get_or_insert_with(|| self.bool(true));
+                            repl[i as usize] = Some(one);
+                            any = true;
+                        } else if a_t {
+                            repl[i as usize] = Some(b_op);
+                            any = true;
+                        } else if b_t {
+                            repl[i as usize] = Some(a);
+                            any = true;
+                        }
+                    }
+                    Op::Bin(Bin::Or, a, b_op) if is_i1 => {
+                        let a_t = self
+                            .norm_guard(a, true)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        let a_f = self
+                            .norm_guard(a, false)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        let b_t = self
+                            .norm_guard(b_op, true)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        let b_f = self
+                            .norm_guard(b_op, false)
+                            .is_some_and(|(gi, gh)| interner.set_implies(self, sid, gi, gh));
+                        if a_t || b_t {
+                            let one = *c_true.get_or_insert_with(|| self.bool(true));
+                            repl[i as usize] = Some(one);
+                            any = true;
+                        } else if a_f && b_f {
+                            let z = *c_false.get_or_insert_with(|| self.bool(false));
+                            repl[i as usize] = Some(z);
+                            any = true;
+                        } else if a_f {
+                            repl[i as usize] = Some(b_op);
+                            any = true;
+                        } else if b_f {
+                            repl[i as usize] = Some(a);
+                            any = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !any {
+            return false;
+        }
+
+        for blk in &mut self.blocks {
+            blk.body.retain(|&i| repl[i as usize].is_none());
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+            }
+        }
+        true
     }
 
     /// Whether instruction `i` must stay whatever reads it.
@@ -6514,5 +7244,213 @@ mod tests {
         assert_eq!(sel2, 1, "at bits=2, finite*finite of unknown sign must stay guarded");
         assert_eq!(cmp2, 2);
         let _ = f_unk2;
+    }
+
+    fn eval_peel_test(m: &Module, inputs: &[u32]) -> Vec<(u32, u32)> {
+        let mut vals: Vec<Option<u32>> = vec![None; m.insts.len()];
+        let mut out = Vec::new();
+        let eval = |vals: &[Option<u32>], v: V| -> u32 {
+            match v {
+                V::Inst(i) => vals[i as usize].expect("defined before use"),
+                V::Const(c) => match m.consts[c as usize].1 {
+                    Const::Int(x) => x as u32,
+                    Const::Float(bits) => bits,
+                    _ => 0,
+                },
+                _ => panic!("unexpected value"),
+            }
+        };
+        let (mut b, mut from) = (0usize, usize::MAX);
+        for _ in 0..4000 {
+            let blk = &m.blocks[b];
+            let joined: Vec<(u32, u32)> = blk
+                .phis
+                .iter()
+                .map(|&p| {
+                    let Op::Phi(inc) = &m.insts[p as usize].op else {
+                        panic!("expected phi")
+                    };
+                    let &(v, _) = inc.iter().find(|x| x.1 == from).expect("phi pred");
+                    (p, eval(&vals, v))
+                })
+                .collect();
+            for (p, x) in joined {
+                vals[p as usize] = Some(x);
+            }
+            for &i in &blk.body {
+                let inst = &m.insts[i as usize];
+                let mask = if m.int_bits(inst.ty) == Some(1) { 1u32 } else { u32::MAX };
+                let r = match &inst.op {
+                    Op::Bin(op, x, y) => {
+                        let (x, y) = (eval(&vals, *x), eval(&vals, *y));
+                        (match op {
+                            Bin::Add => x.wrapping_add(y),
+                            Bin::Sub => x.wrapping_sub(y),
+                            Bin::Mul => x.wrapping_mul(y),
+                            Bin::And => x & y,
+                            Bin::Or => x | y,
+                            Bin::Xor => x ^ y,
+                            _ => panic!("unexpected bin {op:?}"),
+                        }) & mask
+                    }
+                    Op::Cmp(p, x, y) => {
+                        let (x, y) = (eval(&vals, *x), eval(&vals, *y));
+                        u32::from(match *p {
+                            pred::EQ => x == y,
+                            pred::NE => x != y,
+                            pred::IULT => x < y,
+                            pred::IUGE => x >= y,
+                            _ => panic!("unexpected cmp {p}"),
+                        })
+                    }
+                    Op::Select(c, t, f) => {
+                        if eval(&vals, *c) != 0 {
+                            eval(&vals, *t)
+                        } else {
+                            eval(&vals, *f)
+                        }
+                    }
+                    Op::Call(f, args) => {
+                        let a: Vec<u32> = args.iter().map(|&v| eval(&vals, v)).collect();
+                        let name = m.funcs[*f as usize].name.as_str();
+                        if name.contains("Load") {
+                            inputs[a[0] as usize]
+                        } else if name.contains("Store") {
+                            out.push((a[0], a[1]));
+                            0
+                        } else {
+                            a[0]
+                        }
+                    }
+                    other => panic!("unexpected op {other:?}"),
+                };
+                vals[i as usize] = Some(r);
+            }
+            from = b;
+            match blk.term.expect("terminated") {
+                Term::Br(t) => b = t,
+                Term::CondBr(c, t, f) => b = if eval(&vals, c) != 0 { t } else { f },
+                Term::Ret => return out,
+            }
+        }
+        panic!("did not terminate");
+    }
+
+    #[test]
+    fn peel_guards_cs_only_and_keeps_sound_boundaries() {
+        assert!(crate::emit::lower::parse_bool_default_on(None));
+        assert!(crate::emit::lower::parse_bool_default_on(Some("1")));
+        assert!(crate::emit::lower::parse_bool_default_on(Some("on")));
+        assert!(!crate::emit::lower::parse_bool_default_on(Some("0")));
+        assert!(!crate::emit::lower::parse_bool_default_on(Some("off")));
+        assert!(!crate::emit::lower::parse_bool_default_on(Some("false")));
+        assert!(!crate::emit::lower::parse_bool_default_on(Some("no")));
+
+        let build = || {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            m.ptr(fty);
+            let wave = m.function("dx.op.waveReadLaneFirst.i32", fty, Some(Attr::NoUnwind), false);
+            let (k0, k1, k2, k3, k4) = (m.i32(0), m.i32(1), m.i32(2), m.i32(3), m.i32(4));
+            let x = m.call(b, reads, vec![k0, k0]);
+            let old1 = m.call(b, reads, vec![k1, k1]);
+            let old2 = m.call(b, reads, vec![k2, k2]);
+            let y = m.call(b, reads, vec![k3, k3]);
+            let g = m.cmp(b, pred::NE, x, k0);
+            let inner_c = m.cmp(b, pred::EQ, y, k1);
+
+            let t1 = m.bin(b, Bin::Add, x, k4);
+            let sel_a = m.select(b, g, t1, old1);
+            let cg = m.bin(b, Bin::And, inner_c, g);
+            let s_inner = m.select(b, cg, y, sel_a);
+            let sel_b = m.select(b, g, s_inner, old1);
+            let t2 = m.bin(b, Bin::Mul, sel_b, k2);
+            let s_out = m.select(b, g, t2, old2);
+            m.call(b, writes, vec![k0, s_out]);
+
+            // Cross-lane op inside `CondBr(g)` MUST NOT peel pre-branch `select(g, ...)`.
+            let s_wave = m.select(b, g, x, old1);
+            let then_b = m.new_block();
+            let done_b = m.new_block();
+            m.terminate(b, Term::CondBr(g, then_b, done_b));
+            let w = m.call(then_b, wave, vec![s_wave, k0]);
+            m.call(then_b, writes, vec![k1, w]);
+            m.terminate(then_b, Term::Br(done_b));
+            m.terminate(done_b, Term::Ret);
+            (m, b)
+        };
+
+        let cases = [[0, 11, 22, 1], [5, 11, 22, 1], [5, 11, 22, 9], [0, 7, 3, 9]];
+        // CS (`peel_guards = true`): peels `sel_a` and `sel_b`, keeping `s_inner`, `s_out`, `s_wave` (3 selects).
+        let (mut m_cs, b_cs) = build();
+        let expected: Vec<_> = cases.iter().map(|vals| eval_peel_test(&m_cs, vals)).collect();
+        m_cs.optimise_with(DEAD | FOLD | FACTS, true);
+        let cs_selects = m_cs.blocks[b_cs]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m_cs.insts[i as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(cs_selects, 3, "CS peel_guards must peel sel_a and sel_b");
+        for (vals, exp) in cases.iter().zip(&expected) {
+            assert_eq!(*exp, eval_peel_test(&m_cs, vals));
+        }
+        m_cs.write();
+
+        // Non-CS (`peel_guards = false`): does NOT run peel_guards (`sel_a` and `sel_b` remain).
+        let (mut m_ps, b_ps) = build();
+        m_ps.optimise_with(DEAD | FOLD | FACTS, false);
+        let ps_selects = m_ps.blocks[b_ps]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m_ps.insts[i as usize].op, Op::Select(..)))
+            .count();
+        assert!(ps_selects > cs_selects, "non-CS must not peel guards ({ps_selects} vs {cs_selects})");
+        m_ps.write();
+    }
+
+    #[test]
+    fn peel_guards_respects_loop_carried_guard_phis() {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let (k0, k1, k3) = (m.i32(0), m.i32(1), m.i32(3));
+        let init_v = m.call(b, reads, vec![k0, k0]);
+        let head = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b, Term::Br(head));
+
+        let cnt = m.phi(head, i32t);
+        let acc = m.phi(head, i32t);
+        let g_iter = m.cmp(head, pred::NE, cnt, k0);
+        let next_raw = m.bin(head, Bin::Add, acc, k1);
+        let acc_next = m.select(head, g_iter, next_raw, acc);
+        let out_iter = m.select(head, g_iter, acc, k0);
+        m.call(head, writes, vec![cnt, out_iter]);
+        let cnt_next = m.bin(head, Bin::Add, cnt, k1);
+        let more = m.cmp(head, pred::IULT, cnt_next, k3);
+        m.terminate(head, Term::CondBr(more, head, exit));
+        m.set_phi(cnt, vec![(k0, b), (cnt_next, head)]);
+        m.set_phi(acc, vec![(init_v, b), (acc_next, head)]);
+        m.terminate(exit, Term::Ret);
+
+        let cases = [[0], [10], [42]];
+        let expected: Vec<_> = cases.iter().map(|vals| eval_peel_test(&m, vals)).collect();
+        m.optimise_with(DEAD | FOLD | FACTS, true);
+        for (vals, exp) in cases.iter().zip(expected) {
+            assert_eq!(exp, eval_peel_test(&m, vals));
+        }
+        m.write();
     }
 }

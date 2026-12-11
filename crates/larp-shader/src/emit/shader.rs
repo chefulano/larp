@@ -858,7 +858,9 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            let is_compute = self.threads.is_some() && self.mesh.is_none();
+            let peel_guards = is_compute && super::lower::peel_guards_enabled();
+            self.m.optimise_with(passes, peel_guards);
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
